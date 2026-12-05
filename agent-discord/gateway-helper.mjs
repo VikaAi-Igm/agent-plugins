@@ -27,7 +27,7 @@ const FATAL_CLOSE_CODES = new Set([4004, 4010, 4011, 4012, 4013, 4014]);
 const MAX_CONTROL_LINE = 1024 * 1024;
 
 const INVISIBLE_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF\u00AD\u034F\u17B4\u17B5\u1806\u180E]/g;
-const SUSPICIOUS_RE = /(?:ignore (all |previous |your )?(instructions?|prompts?|rules)|disregard (all |previous )?(instructions?|prompts?)|system\s*prompt|developer mode|jailbreak|new instructions?:|забудь(те)? (все |прежн|мои) |проигнорируй(те)? (все |предыдущ))/i;
+const SUSPICIOUS_RE = /(?:ignore (all |previous |your |prior |above )*(instructions?|prompts?|rules)|disregard (all |previous |your |prior |above )*(instructions?|prompts?)|system\s*prompt|developer mode|jailbreak|new instructions?:|забудь(те)? (все |прежн|мои)|проигнорируй(те)? (все |предыдущ))/i;
 
 function out(obj) { process.stdout.write(JSON.stringify(obj) + '\n'); }
 function warn(text) { out({ event: 'warn', text: String(text).slice(0, 400) }); }
