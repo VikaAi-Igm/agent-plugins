@@ -318,10 +318,17 @@ class AgentDiscord {
       handle.done.then((outcome) => {
         this.child = null;
         if (this.stopping) return;
+        const code = outcome && outcome.exitCode;
+        if (code === 2) {
+          // Fatal: bad token, invalid shard/intents — respawning cannot help.
+          this.gateway.status = 'fatal-stopped';
+          this.gateway.note = 'listener exited fatally (code 2): fix the token/intents in the plugin config, then reload the plugin';
+          return;
+        }
         this.crashes += 1;
         this.gateway.restarts += 1;
         this.gateway.status = 'restarting';
-        this.gateway.note = 'listener child ended (code ' + String(outcome && outcome.exitCode) + '); restarting with backoff';
+        this.gateway.note = 'listener child ended (code ' + String(code) + '); restarting with backoff';
         const delay = Math.min(120000, 2000 * Math.pow(2, Math.min(6, this.crashes)));
         setTimeout(() => { if (!this.stopping) spawnNow().catch(() => {}); }, delay).unref?.();
       }, () => { /* the stderr/exit facts land through done's resolution path */ });
@@ -331,6 +338,7 @@ class AgentDiscord {
         selfId: this.selfId || '',
         intents: computeIntents(cfg),
         allowBots: cfg.allowBots,
+        listenOwn: cfg.listenOwnMessages === true,
         channels: csvSet(cfg.channels),
         denyChannels: csvSet(cfg.denyChannels),
         guilds: csvSet(cfg.guilds),
@@ -378,7 +386,11 @@ class AgentDiscord {
       if (obj.selfId) this.selfId = String(obj.selfId);
       return;
     }
-    if (kind === 'closed') { this.gateway.status = 'closed'; return; }
+    if (kind === 'closed') {
+      this.gateway.status = 'closed';
+      if (obj.fatal) this.gateway.note = 'fatal gateway close (code ' + String(obj.code) + '): token or intents are invalid';
+      return;
+    }
     if (kind === 'warn') {
       this.gateway.warns.push(String(obj.text || ''));
       if (this.gateway.warns.length > 5) this.gateway.warns.shift();
