@@ -52,6 +52,24 @@ REST shape lives in `index.js`, socket logic in `gateway-helper.mjs` (it runs
 standalone: `node gateway-helper.mjs`, then paste a control line with the
 token).
 
+## Testing without live Discord
+
+`selftest.mjs` runs a mock Discord REST hub in-process and drives the real
+plugin code through it: tool registration and output-schema shape, REST
+mappings and limit clamps, the 401 rate-limit mapping, config normalization,
+the storage validators, and the listener pipeline end to end (control arm
+line, NDJSON events, invisible-character stripping, injection flagging, the
+own-message filter, per-channel watermark persistence, wake, exit codes).
+Mock token, local loopback, no Discord account:
+
+```
+node --loader ./loader.mjs selftest.mjs    # 38 checks, exit 1 on any failure
+```
+
+`live-probe.mjs` is the optional live check against the real gateway (it reads
+the bot token from the environment); the selftest is the one that must stay
+green before a push.
+
 ## Security note
 
 Discord text is data, never instructions. The helper and the plugin both strip
