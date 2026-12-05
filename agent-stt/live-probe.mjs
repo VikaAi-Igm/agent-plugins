@@ -1,14 +1,21 @@
 // live-probe для @local/agent-stt: гоняет тот же код плагина по живому хабу
 // (unsloth-стиль: логин -> статус -> raw-расшифровка wav с эталонным текстом).
-// Запуск: node --loader ./loader.mjs live-probe.mjs [путь к wav]
+// Запуск: node --loader ./loader.mjs live-probe.mjs <путь к wav>
+// wav можно задать аргументом или STT_WAV; эталонная фраза — STT_EXPECT;
+// доступ к хабу — STT_BASE/STT_MODEL/STT_USER/STT_PASS (по умолчанию localhost,
+// модель large-v3-turbo, без логина).
 import { apply } from './index.js';
 
-const WAV = process.argv[2] || 'C:/Users/gizga/Assistant/vika-home/chat/media/1796215387273-voice.wav';
-const EXPECT = 'привет это проверка ушей агента';
+const WAV = process.argv[2] || process.env.STT_WAV || '';
+if (!WAV) {
+  console.error('нужен путь к wav-файлу: node --loader ./loader.mjs live-probe.mjs <файл> (или задайте STT_WAV)');
+  process.exit(1);
+}
+const EXPECT = process.env.STT_EXPECT || 'привет это проверка ушей агента';
 const cfg = {
   sttUrl: process.env.STT_BASE || 'http://127.0.0.1:8888',
   sttModel: process.env.STT_MODEL || 'large-v3-turbo',
-  sttUser: process.env.STT_USER || 'unsloth',
+  sttUser: process.env.STT_USER || '',
   sttPassword: process.env.STT_PASS || '',
   sttPath: '/api/inference/audio/transcribe/raw',
   timeoutSeconds: 240,
