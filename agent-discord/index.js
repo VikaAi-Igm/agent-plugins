@@ -102,6 +102,11 @@ function renderJson(_args, value) {
 
 const outSchema = {
   type: 'object',
+  // The dsh-tools author DSL requires an explicit openness flag on every
+  // object node (it is compiled synchronously inside defineTool). Tools
+  // legitimately return extra fields (status, retryAfterSeconds, notice,
+  // events, count, watermark, ...), so the object stays open.
+  additionalProperties: true,
   properties: {
     ok: { type: 'boolean' },
     error: { type: 'string' },
