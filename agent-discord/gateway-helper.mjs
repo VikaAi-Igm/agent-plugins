@@ -70,13 +70,27 @@ function accepted(channelId, guildId, dm) {
   return true;
 }
 
+// Snowflake ids are compared as BigInt when both sides are numeric: they are
+// 19 digits today (plain string compare works) but reach 20 digits in ~2035,
+// where string compare silently flips the order.
+function idGt(a, b) {
+  const A = String(a);
+  const B = String(b);
+  if (/^\d+$/.test(A) && /^\d+$/.test(B)) return BigInt(A) > BigInt(B);
+  return A > B;
+}
+
 async function catchUpChannel(ch, meta) {
   try {
     const msgs = await api('/channels/' + ch + '/messages?limit=50');
     if (!Array.isArray(msgs) || !msgs.length) return;
-    const latest = msgs[msgs.length - 1].id;
-    if (state[ch] === undefined) { state[ch] = latest; return; } // first encounter: seed silently
-    const fresh = msgs.filter((m) => m.author && m.id > state[ch] && (allowBots || !m.author.bot) && accepted(ch, meta.guildId, !!meta.dm));
+    // GET /channels/:id/messages returns NEWEST-FIRST: msgs[0] is the newest.
+    // Seed the mark with the newest id — seeding with the oldest
+    // (msgs[msgs.length - 1]) would make the whole batch look fresh on the
+    // next round and re-emit all of it (duplicate avalanche).
+    const newest = msgs[0].id;
+    if (state[ch] === undefined) { state[ch] = newest; return; } // first encounter: seed silently
+    const fresh = msgs.filter((m) => m.author && idGt(m.id, state[ch]) && (allowBots || !m.author.bot) && accepted(ch, meta.guildId, !!meta.dm));
     for (const m of fresh) emitMessage(m, meta);
     if (fresh.length) state[ch] = fresh[0].id;
   } catch { /* channel gone or rate limited; the live phase covers it */ }
@@ -199,7 +213,7 @@ function onPacket(msg) {
 async function onMessageCreate(d) {
   if (!d || !d.author || (selfId && d.author.id === selfId)) return;
   if (d.author.bot && !allowBots) return;
-  if (state[d.channel_id] && d.id <= state[d.channel_id]) return;
+  if (state[d.channel_id] && !idGt(d.id, state[d.channel_id])) return;
   if (!accepted(d.channel_id, d.guild_id, !d.guild_id)) return;
   state[d.channel_id] = d.id;
   if (d.content === null || d.content === '') {
