@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Astra TTS",
+    "description": "Synthesize speech from text with the extracted Astra voice model and get a WAV path to post to a Discord channel."
+  }
+}

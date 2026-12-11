@@ -1,0 +1,10 @@
+# @local/astra-tts — speech synthesis via the voice model extracted from Astra.
+# voiceDir points at the voice assets (sidecar exe, .avox model, proto, gRPC shim
+# and its @grpc dependencies); outDir is where synthesized wavs are saved so they
+# can be posted to a channel. outDir defaults to <voiceDir>/out when empty.
+- insert:
+    - id: astra-tts
+      name: '@local/astra-tts'
+      config:
+        voiceDir: 'C:/Users/Sharki/Documents/deepseek-harness/default-workspace/astra-ref/voice'
+        outDir: ''
