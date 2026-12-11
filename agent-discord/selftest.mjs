@@ -4,7 +4,7 @@
 // NDJSON-события, фильтры ingest, watermarks и пер-канальное сохранение, wake,
 // коды выхода. Никакого настоящего Discord — токен мокрый, сеть локальная.
 // Живую проверку делай через live-probe.mjs (настоящий gateway, настоящий токен).
-// Запуск: node --loader ./loader.mjs selftest.mjs   (38 проверок, exit 1 при провале)
+// Запуск: node --loader ./loader.mjs selftest.mjs   (44 проверок, exit 1 при провале)
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve as resolvePath } from 'node:path';
@@ -61,6 +61,11 @@ const srv = createServer(async (req, res) => {
   if (m === 'PATCH' && /^\/channels\/[^/]+\/messages\/[^/]+$/.test(p)) return send(200, { id: p.split('/').pop(), edited_timestamp: '2026-12-05T01:00:00Z' });
   if (m === 'DELETE' && /^\/channels\/[^/]+\/messages\/[^/]+$/.test(p)) return send(204);
   if (m === 'PUT' && /\/reactions\/[^/]+\/@me$/.test(p)) return send(204);
+  if (m === 'GET' && p === '/users/@me/channels') return send(200, [
+    { id: 'd1', type: 1, recipients: [{ global_name: 'Taske', username: 'taske' }] },
+    { id: 'd2', type: 1, recipients: [{ username: 'vika_bot', bot: true }] },
+  ]);
+  if (m === 'GET' && p === '/mock-upload.png') { res.writeHead(200, { 'Content-Type': 'image/png' }); res.end(Buffer.from('fake-png-bytes')); return; }
   return send(404, { message: 'no route for ' + m + ' ' + p });
 });
 await new Promise((r) => srv.listen(0, '127.0.0.1', r));
@@ -163,9 +168,9 @@ mod.apply(A.ctx, { apiBaseUrl: BASE + '/', gatewayEnabled: false });
 const stopA = await A.start();
 const toolA = (name) => A.registered.find((t) => t.name === name);
 
-await T('apply регистрирует ровно десять инструментов discord_', () => {
+await T('apply регистрирует ровно двенадцать инструментов discord_', () => {
   const names = A.registered.map((t) => t.name).sort().join(',');
-  const expected = ['discord_delete_message', 'discord_edit_message', 'discord_list_channels', 'discord_list_guilds', 'discord_listen_now', 'discord_listen_state', 'discord_react', 'discord_read_messages', 'discord_send_message', 'discord_status'].join(',');
+  const expected = ['discord_delete_message', 'discord_edit_message', 'discord_list_channels', 'discord_list_dms', 'discord_list_guilds', 'discord_listen_now', 'discord_listen_state', 'discord_post_image', 'discord_react', 'discord_read_messages', 'discord_send_message', 'discord_status'].join(',');
   return names === expected || names;
 });
 
@@ -275,6 +280,54 @@ await T('react кодирует эмодзи в пути реакций', async 
   const req = requests.slice(before).find((q) => q.method === 'PUT');
   return (r.ok === true && r.reacted === '👍' &&
     req && req.path === '/channels/c1/messages/6000000000000000001/reactions/%F0%9F%91%8D/@me') || { r, req };
+});
+
+await T('post_image отправляет файл из локального пути с подписью', async () => {
+  const { writeFile, unlink } = await import('node:fs/promises');
+  const tmp = resolvePath(HERE, '.selftest-upload.png');
+  await writeFile(tmp, Buffer.from('fake-png-bytes'));
+  const before = requests.length;
+  const r = await toolA('discord_post_image').execute({ channelId: 'c1', pathOrUrl: tmp, caption: 'смотри' });
+  await unlink(tmp);
+  const req = requests.slice(before).find((q) => q.method === 'POST');
+  return (r.ok === true && r.messageId === '6000000000000000001' && r.filename === '.selftest-upload.png' &&
+    req && req.path === '/channels/c1/messages' && req.body.includes('смотри') && req.body.includes('.selftest-upload.png')) || { r, req };
+});
+
+await T('post_image скачивает файл по http-ссылке и берёт имя из URL', async () => {
+  const before = requests.length;
+  const r = await toolA('discord_post_image').execute({ channelId: 'c2', pathOrUrl: BASE + '/mock-upload.png' });
+  const req = requests.slice(before).find((q) => q.method === 'POST');
+  return (r.ok === true && r.filename === 'mock-upload.png' &&
+    req && req.path === '/channels/c2/messages' && req.body.includes('mock-upload.png')) || { r, req };
+});
+
+await T('post_image обрезает подпись до 2000 символов', async () => {
+  const { writeFile, unlink } = await import('node:fs/promises');
+  const tmp = resolvePath(HERE, '.selftest-upload2.png');
+  await writeFile(tmp, Buffer.from('x'));
+  const before = requests.length;
+  const r = await toolA('discord_post_image').execute({ channelId: 'c1', pathOrUrl: tmp, caption: 'x'.repeat(2500) });
+  await unlink(tmp);
+  const req = requests.slice(before).find((q) => q.method === 'POST');
+  return (r.ok === true && req.body.includes('x'.repeat(2000)) && !req.body.includes('x'.repeat(2001))) || { r };
+});
+
+await T('post_image отвергает вызов без channelId', async () => {
+  const r = await toolA('discord_post_image').execute({ pathOrUrl: 'x.png' });
+  return (r.ok === false && /channelId is required/.test(r.error)) || r;
+});
+
+await T('post_image сообщает о неудачном скачивании по ссылке', async () => {
+  const r = await toolA('discord_post_image').execute({ channelId: 'c1', pathOrUrl: BASE + '/no-such-file.png' });
+  return (r.ok === false && /download failed: 404/.test(r.error)) || r;
+});
+
+await T('list_dms маппит лички с id, типом и именами собеседников и несёт notice', async () => {
+  const r = await toolA('discord_list_dms').execute({});
+  return (r.ok === true && r.notice === NOTICE && r.dms.length === 2 &&
+    r.dms[0].id === 'd1' && r.dms[0].type === 1 && r.dms[0].recipients[0] === 'Taske' &&
+    r.dms[1].recipients[0] === 'vika_bot') || r;
 });
 
 await T('401 маппится в ok:false со status, retryAfterSeconds и rateRemaining', async () => {
