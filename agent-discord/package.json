@@ -7,6 +7,7 @@
   "exports": {
     ".": "./index.js",
     "./gateway-helper": "./gateway-helper.mjs",
+    "./voice-helper": "./voice-helper.mjs",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json",
@@ -15,15 +16,18 @@
   "files": [
     "index.js",
     "gateway-helper.mjs",
+    "voice-helper.mjs",
     "cordis.patch.yml",
     "README.md",
     "locale/*.json",
     "icon.svg"
   ],
   "dependencies": {
-    "@deepseek-ai/dsh-tools": "^0.2.0",
-    "@deepseek-ai/dsh-credentials": "^0.2.0",
-    "@deepseek-ai/dsh-llm": "^0.2.0"
+    "@deepseek-ai/dsh-tools": "^0.2.0-0",
+    "@deepseek-ai/dsh-credentials": "^0.2.0-0",
+    "@deepseek-ai/dsh-llm": "^0.2.0-0",
+    "opusscript": "^0.1.1",
+    "tweetnacl": "^1.0.3"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.0"

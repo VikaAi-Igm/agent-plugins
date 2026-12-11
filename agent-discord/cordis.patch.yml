@@ -36,3 +36,14 @@
         helperPath: ''
         catchupLimit: 40
         requestTimeoutMs: 25000
+        # Voice (discord_voice_join / discord_voice_speak / discord_voice_leave).
+        # voiceDir is where the Astra voice assets live (astra-tts.mjs shim +
+        # sidecar); the plugin synthesizes there and the voice-helper child
+        # streams the audio. voiceDefaultChannelId is the channel discord_voice_join
+        # uses when called without a channelId.
+        voiceEnabled: true
+        voiceDir: 'C:/Users/Sharki/Documents/deepseek-harness/default-workspace/astra-ref/voice'
+        voiceDefaultChannelId: ''
+        voiceHelperPath: ''
+        joinTimeoutMs: 20000
+        speakTimeoutMs: 180000

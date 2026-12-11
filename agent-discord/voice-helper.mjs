@@ -1,0 +1,917 @@
+// agent-discord voice helper — one process, NDJSON both ways (same shape as
+// gateway-helper.mjs). This child owns everything below the plugin's REST
+// layer for voice: its own main gateway connection (voice state handshake),
+// the voice gateway, IP discovery, WAV -> 48 kHz mono PCM -> Opus 20 ms
+// frames, and the encrypted RTP stream over UDP.
+//
+// stdin: one control line (JSON) per command:
+//   {"cmd":"arm","token"?,"selfId"?}        — arm the helper (token falls back
+//                                             to DISCORD_TOKEN env)
+//   {"cmd":"join","channelId","guildId"?}   — join a voice channel (guildId is
+//                                             resolved via REST when missing)
+//   {"cmd":"speak","id","wavBase64"}        — play a 16-bit PCM WAV as speech
+//   {"cmd":"leave"}                         — leave the channel and reset
+// stdin close => clean shutdown, exit 0.
+//
+// stdout: event lines (JSON), one per object:
+//   {"event":"hello","nodeVersion":...}
+//   {"event":"voice_state","stage":...}     — handshake progress
+//   {"event":"voice_ready","channelId","guildId","ssrc","mode","endpoint",
+//    "localIp","localPort"}
+//   {"event":"speech_started","id"}
+//   {"event":"speech_done","id","frames","durationMs"}
+//   {"event":"speech_failed","id","error"}
+//   {"event":"voice_left"}
+//   {"event":"voice_lost","reason"}
+//   {"event":"warn","text":...}
+//
+// Wire formats below were verified against @discordjs/voice 0.19.x and the
+// discord-api-types voice v4 payload definitions:
+//   voice WS opcodes: Identify=0, SelectProtocol=1, Ready=2, Heartbeat=3,
+//     SessionDescription=4, Speaking=5, HeartbeatAck=6, Resume=7, Hello=8
+//   RTP header: [0]=0x80, [1]=120 (Opus payload type), sequence uint16 BE @2,
+//     timestamp uint32 BE @4 (+960 per 20 ms frame), ssrc uint32 BE @8
+//   IP discovery: 74-byte request (type=1, length=70, ssrc); response type=2,
+//     ip = bytes 8..NUL, port = last 2 bytes BE
+//   keep-alive: 8-byte packet, counter uint32 LE, every 5000 ms
+import { createInterface } from 'node:readline';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import dgram from 'node:dgram';
+
+const require = createRequire(import.meta.url);
+
+const API = process.env.DISCORD_API_BASE || 'https://discord.com/api/v10';
+const GATEWAY_URL = process.env.DISCORD_GATEWAY_URL || 'wss://gateway.discord.gg/?v=10';
+// GUILDS (1<<0) | GUILD_VOICE_STATES (1<<7): the minimum set for the voice
+// handshake (state update in, VOICE_SERVER_UPDATE out).
+const VOICE_INTENTS = (1 << 0) | (1 << 7);
+// Hard cap on one speak line (base64 WAV). 24 MiB of base64 is ~18 MiB of WAV
+// (~3 minutes at 48 kHz mono 16-bit) — far above any realistic TTS utterance.
+const MAX_SPEAK_LINE = 24 * 1024 * 1024;
+const MAX_CONTROL_LINE = 1024 * 1024;
+// Encryption modes in preference order; the first one the voice gateway's
+// Ready payload offers wins. The legacy xsalsa20 trio predates the DAVE-era
+// rtpsize modes but is still offered on some sessions, so all five are known.
+const MODE_PREFERENCE = [
+  'aead_xchacha20_poly1305_rtpsize',
+  'aead_aes256_gcm_rtpsize',
+  'xsalsa20_poly1305',
+  'xsalsa20_poly1305_suffix',
+  'xsalsa20_poly1305_lite',
+];
+const FRAME_MS = 20;
+const FRAME_SAMPLES = 48000 * FRAME_MS / 1000; // 960 samples per channel
+const TAIL_SILENT_FRAMES = 3;                  // 60 ms of silence so the tail does not clip
+
+// --- pure helpers (exported for the selftest) -------------------------------
+
+function out(obj) { process.stdout.write(JSON.stringify(obj) + '\n'); }
+
+// Secret keys arrive as JSON number arrays on current Discord; base64 strings
+// were the old format and older libraries assumed them. Accept both.
+export function toSecretKey(value) {
+  if (Buffer.isBuffer(value)) return value;
+  if (Array.isArray(value)) return Buffer.from(value);
+  if (typeof value === 'string') {
+    const buf = Buffer.from(value, 'base64');
+    if (buf.length === 32 || buf.length === 0) return buf;
+    // Not plausible base64: treat the string itself as raw bytes.
+    return Buffer.from(value, 'utf8');
+  }
+  throw new Error('secret_key has an unsupported wire type: ' + typeof value);
+}
+
+export function pickMode(offered) {
+  const list = Array.isArray(offered) ? offered : [];
+  for (const mode of MODE_PREFERENCE) if (list.includes(mode)) return mode;
+  return list.length ? list[0] : 'xsalsa20_poly1305';
+}
+
+export function randomNBit(bits) { return Math.floor(Math.random() * 2 ** bits); }
+
+// 74-byte IP discovery request: type=1, length=70, ssrc, zero padding.
+export function makeDiscoveryPacket(ssrc) {
+  const buf = Buffer.alloc(74);
+  buf.writeUInt16BE(1, 0);
+  buf.writeUInt16BE(70, 2);
+  buf.writeUInt32BE(ssrc >>> 0, 4);
+  return buf;
+}
+
+// Discovery response: type=2, then ssrc, NUL-terminated ip, port BE.
+// Returns null for anything that is not a discovery reply.
+export function parseDiscoveryResponse(buf) {
+  if (!buf || buf.length < 10 || buf.readUInt16BE(0) !== 2) return null;
+  const nul = buf.indexOf(0, 8);
+  if (nul <= 8) return null;
+  const ip = buf.subarray(8, nul).toString('utf8');
+  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return null;
+  const port = buf.readUInt16BE(buf.length - 2);
+  return { ip, port };
+}
+
+// 8-byte keep-alive packet: incrementing counter, uint32 LE.
+export function makeKeepalivePacket(counter) {
+  const buf = Buffer.alloc(8);
+  buf.writeUInt32LE(counter >>> 0, 0);
+  return buf;
+}
+
+// 12-byte RTP header for one Opus frame: V=2, no extension/padding/CSRC,
+// payload type 120 (Opus), sequence/timestamp/ssrc big-endian.
+export function buildRtpHeader({ sequence, timestamp, ssrc }) {
+  const buf = Buffer.alloc(12);
+  buf[0] = 0x80;
+  buf[1] = 120;
+  buf.writeUInt16BE(sequence & 0xffff, 2);
+  buf.writeUInt32BE(timestamp >>> 0, 4);
+  buf.writeUInt32BE(ssrc >>> 0, 8);
+  return buf;
+}
+
+// HChaCha20 — the key-derivation half of XChaCha20 (draft-irtf-cfrg-xchacha).
+// ChaCha state layout: 4 constant words, 8 key words, then 4 nonce words
+// (no block counter). After 20 rounds the first and last rows of the state
+// are concatenated (little-endian) into a 32-byte subkey. Node's crypto has
+// no xchacha20-poly1305 cipher, so the AEAD xchacha mode builds on this.
+export function hchacha20(key, nonce16) {
+  if (key.length !== 32) throw new Error('hchacha20: key must be 32 bytes');
+  if (nonce16.length !== 16) throw new Error('hchacha20: nonce must be 16 bytes');
+  const s = new Uint32Array(16);
+  s[0] = 0x61707865; s[1] = 0x3320646e; s[2] = 0x79622d32; s[3] = 0x6b206574;
+  for (let i = 0; i < 8; i++) s[4 + i] = key.readUInt32LE(i * 4);
+  for (let i = 0; i < 4; i++) s[12 + i] = nonce16.readUInt32LE(i * 4);
+  const x = s.slice();
+  const rotl = (v, c) => ((v << c) | (v >>> (32 - c))) >>> 0;
+  const quarter = (a, b, c, d) => {
+    x[a] = (x[a] + x[b]) >>> 0; x[d] = rotl(x[d] ^ x[a], 16);
+    x[c] = (x[c] + x[d]) >>> 0; x[b] = rotl(x[b] ^ x[c], 12);
+    x[a] = (x[a] + x[b]) >>> 0; x[d] = rotl(x[d] ^ x[a], 8);
+    x[c] = (x[c] + x[d]) >>> 0; x[b] = rotl(x[b] ^ x[c], 7);
+  };
+  for (let i = 0; i < 10; i++) {
+    quarter(0, 4, 8, 12); quarter(1, 5, 9, 13); quarter(2, 6, 10, 14); quarter(3, 7, 11, 15);
+    quarter(0, 5, 10, 15); quarter(1, 6, 11, 12); quarter(2, 7, 8, 13); quarter(3, 4, 9, 14);
+  }
+  const out = Buffer.alloc(32);
+  const words = [0, 1, 2, 3, 12, 13, 14, 15];
+  for (let i = 0; i < 8; i++) out.writeUInt32LE(x[words[i]], i * 4);
+  return out;
+}
+
+// Encrypt one Opus frame per mode and assemble the full UDP payload.
+//   xsalsa20_poly1305      — tweetnacl secretbox, nonce = RTP header + 12 zeros
+//   xsalsa20_poly1305_suffix — random 24-byte nonce appended as a suffix
+//   xsalsa20_poly1305_lite — 24-byte nonce (4-byte counter + zeros), counter appended
+//   aead_xchacha20_*       — XChaCha20-Poly1305: HChaCha20 subkey from the first
+//                            16 nonce bytes + RFC 8439 ChaCha20-Poly1305 on the
+//                            remaining 8 nonce bytes prefixed with 4 NUL bytes
+//   aead_*_rtpsize         — Node AEAD cipher, AAD = RTP header, 4-byte
+//                            counter prefix in a 12/24-byte nonce + suffix
+// Returns the complete packet buffer.
+export function encryptAudioPacket({ mode, key, header, payload, counter, random }) {
+  const nacl = require('tweetnacl');
+  const secretbox = (msg, nonce) => Buffer.from(nacl.secretbox(msg, nonce, key));
+  switch (mode) {
+    case 'xsalsa20_poly1305': {
+      const nonce = Buffer.alloc(24);
+      header.copy(nonce, 0, 0, 12);
+      return Buffer.concat([header, secretbox(payload, nonce)]);
+    }
+    case 'xsalsa20_poly1305_suffix': {
+      const nonce = random ? random(24) : nacl.randomBytes(24);
+      return Buffer.concat([header, secretbox(payload, nonce), nonce]);
+    }
+    case 'xsalsa20_poly1305_lite': {
+      // secretbox needs a 24-byte nonce: 4-byte counter + 20 zeros; the
+      // 4-byte counter rides along as the packet suffix for the receiver.
+      const nonce = Buffer.alloc(24);
+      nonce.writeUInt32BE(counter >>> 0, 0);
+      const suffix = Buffer.alloc(4);
+      suffix.writeUInt32BE(counter >>> 0, 0);
+      return Buffer.concat([header, secretbox(payload, nonce), suffix]);
+    }
+    case 'aead_xchacha20_poly1305_rtpsize': {
+      const { createCipheriv } = require('node:crypto');
+      const nonce = Buffer.alloc(24);
+      nonce.writeUInt32BE(counter >>> 0, 0);
+      // XChaCha20-Poly1305 (draft-irtf-cfrg-xchacha): HChaCha20 turns the
+      // first 16 nonce bytes into a subkey, then RFC 8439 ChaCha20-Poly1305
+      // runs on the remaining 8 nonce bytes prefixed with 4 NUL bytes.
+      const subkey = hchacha20(key, nonce.subarray(0, 16));
+      const subnonce = Buffer.concat([Buffer.alloc(4), nonce.subarray(16, 24)]);
+      const cipher = createCipheriv('chacha20-poly1305', subkey, subnonce);
+      cipher.setAAD(header);
+      const suffix = Buffer.alloc(4);
+      suffix.writeUInt32BE(counter >>> 0, 0);
+      return Buffer.concat([header, cipher.update(payload), cipher.final(), cipher.getAuthTag(), suffix]);
+    }
+    case 'aead_aes256_gcm_rtpsize': {
+      const { createCipheriv } = require('node:crypto');
+      const nonce = Buffer.alloc(12);
+      nonce.writeUInt32BE(counter >>> 0, 0);
+      const cipher = createCipheriv('aes-256-gcm', key, nonce);
+      cipher.setAAD(header);
+      const suffix = Buffer.alloc(4);
+      suffix.writeUInt32BE(counter >>> 0, 0);
+      return Buffer.concat([header, cipher.update(payload), cipher.final(), cipher.getAuthTag(), suffix]);
+    }
+    default:
+      throw new Error('unsupported encryption mode: ' + mode);
+  }
+}
+
+// Parse a RIFF/WAVE buffer into { sampleRate, channels, bits, pcm: Int16Array }.
+// Integer PCM (8/16/24/32-bit) and IEEE float are normalized to 16-bit; other
+// encodings (ADPCM etc.) are rejected with a clear error.
+export function parseWav(buf) {
+  if (!Buffer.isBuffer(buf)) buf = Buffer.from(buf);
+  if (buf.length < 12 || buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') {
+    throw new Error('not a RIFF/WAVE file');
+  }
+  let pos = 12;
+  let fmt = null;
+  let data = null;
+  while (pos + 8 <= buf.length) {
+    const id = buf.toString('ascii', pos, pos + 4);
+    const size = buf.readUInt32LE(pos + 4);
+    const body = buf.subarray(pos + 8, pos + 8 + size);
+    if (id === 'fmt ') {
+      fmt = {
+        format: body.readUInt16LE(0),
+        channels: body.readUInt16LE(2),
+        sampleRate: body.readUInt32LE(4),
+        bits: body.readUInt16LE(14),
+      };
+      // WAVE_FORMAT_EXTENSIBLE (0xFFFE): the real format hides in the GUID.
+      if (fmt.format === 0xfffe && size >= 26) fmt.format = body.readUInt16LE(16);
+    } else if (id === 'data') {
+      data = body;
+    }
+    pos += 8 + size + (size % 2); // chunks are word-aligned
+  }
+  if (!fmt) throw new Error('WAV has no fmt chunk');
+  if (!data || !data.length) throw new Error('WAV has no data chunk');
+  if (![0x0001, 0x0003, 0xfffe].includes(fmt.format)) {
+    throw new Error('unsupported WAV format tag 0x' + fmt.format.toString(16) + ' (need PCM or IEEE float)');
+  }
+  if (!fmt.channels || !fmt.sampleRate) throw new Error('WAV fmt chunk is missing channels or sample rate');
+  const float = fmt.format === 0x0003;
+  const samples = new Int16Array(data.length * 8 / fmt.bits);
+  for (let i = 0; i < samples.length; i++) {
+    let v;
+    if (float) {
+      v = fmt.bits === 32 ? data.readFloatLE(i * 4) : data.readDoubleLE(i * 8);
+      v = Math.max(-1, Math.min(1, v)) * 32767;
+    } else if (fmt.bits === 8) {
+      v = (data[i] - 128) * 256; // 8-bit WAV is unsigned
+    } else if (fmt.bits === 16) {
+      v = data.readInt16LE(i * 2);
+    } else if (fmt.bits === 24) {
+      v = data.readIntLE(i * 3, 3) >> 8; // sign-extend 24 -> 16 by dropping the low byte
+    } else if (fmt.bits === 32) {
+      v = data.readInt32LE(i * 4) >> 16;
+    } else {
+      throw new Error('unsupported bit depth ' + fmt.bits);
+    }
+    samples[i] = Math.max(-32768, Math.min(32767, Math.round(v)));
+  }
+  return { sampleRate: fmt.sampleRate, channels: fmt.channels, bits: fmt.bits, pcm: samples };
+}
+
+// Mix down to mono and resample to 48 kHz (linear interpolation). Already-48k
+// mono input passes through untouched. Returns a fresh Int16Array.
+export function toMono48k({ sampleRate, channels, pcm }) {
+  let mono = pcm;
+  if (channels > 1) {
+    mono = new Int16Array(pcm.length / channels);
+    for (let i = 0; i < mono.length; i++) {
+      let sum = 0;
+      for (let c = 0; c < channels; c++) sum += pcm[i * channels + c];
+      mono[i] = Math.round(sum / channels);
+    }
+  }
+  if (sampleRate === 48000) return mono;
+  const ratio = sampleRate / 48000;
+  const outLen = Math.max(1, Math.floor(mono.length / ratio));
+  const resampled = new Int16Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const src = i * ratio;
+    const lo = Math.floor(src);
+    const hi = Math.min(mono.length - 1, lo + 1);
+    const frac = src - lo;
+    resampled[i] = Math.round(mono[lo] * (1 - frac) + mono[hi] * frac);
+  }
+  return resampled;
+}
+
+// Split 48 kHz mono PCM into 20 ms frames, zero-padding the last one.
+export function splitFrames(pcm48k) {
+  const frames = [];
+  for (let pos = 0; pos < pcm48k.length; pos += FRAME_SAMPLES) {
+    const chunk = pcm48k.subarray(pos, Math.min(pos + FRAME_SAMPLES, pcm48k.length));
+    const frame = Buffer.alloc(FRAME_SAMPLES * 2);
+    Buffer.from(chunk.buffer, chunk.byteOffset, chunk.length).copy(frame);
+    frames.push(frame);
+  }
+  if (!frames.length) frames.push(Buffer.alloc(FRAME_SAMPLES * 2));
+  return frames;
+}
+
+// --- the connection class ----------------------------------------------------
+
+// Lazy Opus loader: opusscript is CJS and only needed while speaking, so a
+// helper that only joins a channel never pays for it (and tests can inject).
+export function loadOpusDefault() {
+  const OpusScript = require('opusscript');
+  return new OpusScript(48000, 1, OpusScript.Application.VOIP);
+}
+
+export class VoiceConnection {
+  constructor(options = {}) {
+    this.token = String(options.token || '');
+    this.selfId = String(options.selfId || '');
+    this.apiBase = options.apiBase || API;
+    this.gatewayUrl = options.gatewayUrl || GATEWAY_URL;
+    this.onEvent = typeof options.onEvent === 'function' ? options.onEvent : () => {};
+    // Injectable IO (tests drive these instead of real sockets/timers):
+    this.WebSocketImpl = options.WebSocket || WebSocket;
+    this.createSocket = options.createSocket || (() => dgram.createSocket('udp4'));
+    this.loadOpus = options.loadOpus || loadOpusDefault;
+    this.now = options.now || (() => Date.now());
+    this.schedule = options.schedule || ((fn, ms) => setTimeout(fn, ms));
+    // Connection state machine:
+    // idle -> main -> joining -> voice -> ready -> (leaving) -> idle
+    this.state = 'idle';
+    this.target = null;        // { channelId, guildId } pending/active join
+    this.sessionId = '';       // voice session id from the bot's VOICE_STATE_UPDATE
+    this.voiceToken = '';      // token from VOICE_SERVER_UPDATE
+    this.endpoint = '';
+    this.mainWs = null;
+    this.voiceWs = null;
+    this.udp = null;
+    this.mainWsGen = 0;
+    this.voiceWsGen = 0;
+    this.mainSeq = null;
+    this.mainHbTimer = null;
+    this.mainHbAcked = true;
+    this.voiceHbTimer = null;
+    this.voiceHbAcked = true;
+    this.keepAliveTimer = null;
+    this.keepAliveCounter = 0;
+    this.mode = '';
+    this.secretKey = null;
+    this.ssrc = 0;
+    this.localIp = '';
+    this.localPort = 0;
+    this.rtpSequence = 0;
+    this.rtpTimestamp = 0;
+    this.rtpCounter = 0;
+    this.speakQueue = [];
+    this.speaking = false;
+    this.discoveryTimeout = null;
+    this.joinTimeout = null;
+  }
+
+  emit(event, extra) { this.onEvent({ event, ...extra }); }
+  warn(text) { this.emit('warn', { text: String(text).slice(0, 400) }); }
+
+  async api(path) {
+    const res = await fetch(this.apiBase + path, {
+      headers: { authorization: 'Bot ' + this.token },
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!res.ok) {
+      const body = (await res.text().catch(() => '')).slice(0, 180);
+      throw new Error('api ' + res.status + ' on ' + path + (body ? ': ' + body : ''));
+    }
+    return res.json();
+  }
+
+  // ------------------------------------------------------------------ arming
+  async arm({ token, selfId } = {}) {
+    if (token) this.token = String(token);
+    if (!this.token) throw new Error('no token in control line or DISCORD_TOKEN env');
+    if (selfId) this.selfId = String(selfId);
+    if (!this.selfId) {
+      const me = await this.api('/users/@me');
+      this.selfId = String((me && me.id) || '');
+      if (!this.selfId) throw new Error('could not resolve the bot user id');
+    }
+    if (this.state === 'idle') {
+      this.state = 'main';
+      this.emit('voice_state', { stage: 'main-connecting' });
+      this.connectMainGateway();
+    }
+  }
+
+  // -------------------------------------------------------------------- join
+  async join({ channelId, guildId } = {}) {
+    if (!channelId) throw new Error('join needs a channelId');
+    if (!this.token) throw new Error('not armed: no token');
+    channelId = String(channelId);
+    if (!guildId) {
+      // Resolve the guild from the channel so callers can pass a bare channel id.
+      const ch = await this.api('/channels/' + encodeURIComponent(channelId));
+      if (!ch || !ch.id) throw new Error('channel ' + channelId + ' was not found');
+      if (![2, 13].includes(Number(ch.type))) {
+        throw new Error('channel ' + channelId + ' (type ' + ch.type + ') is not a voice or stage channel');
+      }
+      guildId = ch.guild_id;
+      if (!guildId) throw new Error('channel ' + channelId + ' has no guild_id');
+    }
+    this.target = { channelId, guildId: String(guildId) };
+    if (this.state === 'idle' || this.state === 'main') {
+      if (this.state === 'idle') {
+        this.state = 'main';
+        this.emit('voice_state', { stage: 'main-connecting' });
+        this.connectMainGateway();
+      }
+      return; // the READY/voice-state handlers finish the join
+    }
+    // Already on a main gateway connection: push the state update now.
+    this.state = 'joining';
+    this.sendVoiceStateUpdate();
+  }
+
+  // ------------------------------------------------------------- main gateway
+  connectMainGateway() {
+    const gen = ++this.mainWsGen;
+    this.mainWs = new this.WebSocketImpl(this.gatewayUrl);
+    this.mainWs.onmessage = (ev) => {
+      if (gen !== this.mainWsGen) return;
+      let msg;
+      try { msg = JSON.parse(typeof ev.data === 'string' ? ev.data : String(ev.data)); }
+      catch { this.warn('main gateway packet was not JSON'); return; }
+      this.onMainPacket(msg);
+    };
+    this.mainWs.onerror = () => { /* onclose follows and schedules the retry */ };
+    this.mainWs.onclose = (closeEvent) => {
+      if (gen !== this.mainWsGen) return;
+      this.clearMainHeartbeat();
+      if (this.state === 'idle' || this.state === 'leaving') return;
+      const code = closeEvent && closeEvent.code;
+      if ([4004, 4010, 4011, 4012, 4013, 4014].includes(code)) {
+        this.emit('voice_lost', { reason: 'fatal main gateway close code ' + code });
+        this.resetConnection();
+        return;
+      }
+      // Transient drop while a join/target is active: reconnect and re-push.
+      this.mainWs = null;
+      this.schedule(() => {
+        if (this.state === 'idle' || this.state === 'leaving') return;
+        this.emit('voice_state', { stage: 'main-reconnecting' });
+        this.connectMainGateway();
+      }, 2000);
+    };
+  }
+
+  onMainPacket(msg) {
+    const { op, d, t, s } = msg;
+    if (s !== undefined && s !== null) this.mainSeq = s;
+    if (op === 10) { // HELLO: start heartbeating, then identify
+      this.startMainHeartbeat(d && d.heartbeat_interval);
+      this.sendMain(2, {
+        token: this.token,
+        intents: VOICE_INTENTS,
+        properties: { os: process.platform, browser: 'agent-discord', device: 'agent-discord' },
+      });
+      return;
+    }
+    if (op === 11) { this.mainHbAcked = true; return; } // heartbeat ACK
+    if (op === 1) { // server asked for an immediate heartbeat
+      this.sendMain(1, this.mainSeq === null ? null : this.mainSeq);
+      return;
+    }
+    if (op === 7) { // RECONNECT
+      this.mainWsGen += 1;
+      try { if (this.mainWs) this.mainWs.close(); } catch {}
+      this.mainWs = null;
+      this.schedule(() => { if (this.state !== 'idle' && this.state !== 'leaving') this.connectMainGateway(); }, 1500);
+      return;
+    }
+    if (op === 0 && t) {
+      if (t === 'READY') {
+        this.emit('voice_state', { stage: 'main-ready' });
+        if (this.target) { this.state = 'joining'; this.sendVoiceStateUpdate(); }
+        return;
+      }
+      if (t === 'VOICE_STATE_UPDATE' && d) {
+        // The bot's own voice state carries the session id the voice gateway
+        // needs for its Identify; other users' states are irrelevant here.
+        if (String(d.user_id) === this.selfId) {
+          this.sessionId = String(d.session_id || '');
+          if (this.target && String(d.channel_id || '') === this.target.channelId) {
+            this.emit('voice_state', { stage: 'state-confirmed' });
+          }
+        }
+        return;
+      }
+      if (t === 'VOICE_SERVER_UPDATE' && d) {
+        this.voiceToken = String(d.token || '');
+        this.endpoint = String(d.endpoint || '');
+        if (!this.voiceToken || !this.endpoint) {
+          this.warn('VOICE_SERVER_UPDATE lacked token or endpoint');
+          return;
+        }
+        this.emit('voice_state', { stage: 'voice-server-update' });
+        this.state = 'voice';
+        this.connectVoiceGateway();
+        return;
+      }
+    }
+  }
+
+  sendMain(op, d) {
+    if (this.mainWs && this.mainWs.readyState === 1) {
+      try { this.mainWs.send(JSON.stringify({ op, d })); } catch { /* a close follows */ }
+    }
+  }
+
+  startMainHeartbeat(interval) {
+    this.clearMainHeartbeat();
+    this.mainHbAcked = true;
+    const ms = Number(interval) > 0 ? Number(interval) : 45000;
+    // One timer per beat; each beat re-arms itself. A missed ACK means the
+    // socket is a zombie — force a fresh connection rather than wait forever.
+    const beatOnce = () => {
+      if (this.state === 'idle' || this.state === 'leaving') return;
+      if (!this.mainHbAcked) {
+        this.mainWsGen += 1;
+        try { if (this.mainWs) this.mainWs.close(); } catch {}
+        this.mainWs = null;
+        this.schedule(() => { if (this.state !== 'idle' && this.state !== 'leaving') this.connectMainGateway(); }, 2000);
+        return;
+      }
+      this.mainHbAcked = false;
+      this.sendMain(1, this.mainSeq === null ? null : this.mainSeq);
+      this.mainHbTimer = this.schedule(beatOnce, ms);
+    };
+    this.mainHbTimer = this.schedule(beatOnce, ms);
+  }
+
+  clearMainHeartbeat() {
+    if (this.mainHbTimer && typeof this.mainHbTimer.clear === 'function') { try { this.mainHbTimer.clear(); } catch {} }
+    else if (this.mainHbTimer && typeof this.mainHbTimer.cancel === 'function') { try { this.mainHbTimer.cancel(); } catch {} }
+    this.mainHbTimer = null;
+  }
+
+  sendVoiceStateUpdate() {
+    if (!this.target) return;
+    this.sendMain(4, {
+      guild_id: this.target.guildId,
+      channel_id: this.target.channelId,
+      self_mute: false,
+      self_deaf: false,
+    });
+    this.emit('voice_state', { stage: 'state-sent' });
+  }
+
+  // ------------------------------------------------------------ voice gateway
+  connectVoiceGateway() {
+    const gen = ++this.voiceWsGen;
+    this.voiceWs = new this.WebSocketImpl('wss://' + this.endpoint + '?v=4');
+    this.voiceWs.onmessage = (ev) => {
+      if (gen !== this.voiceWsGen) return;
+      let msg;
+      try { msg = JSON.parse(typeof ev.data === 'string' ? ev.data : String(ev.data)); }
+      catch { this.warn('voice gateway packet was not JSON'); return; }
+      this.onVoicePacket(msg);
+    };
+    this.voiceWs.onerror = () => { /* onclose follows */ };
+    this.voiceWs.onclose = (closeEvent) => {
+      if (gen !== this.voiceWsGen) return;
+      this.clearVoiceHeartbeat();
+      if (this.state === 'idle' || this.state === 'leaving') return;
+      const code = closeEvent && closeEvent.code;
+      // 4015 (server crashed) and codes below 4000 are resumable; everything
+      // else means the session is gone. The parent may re-join.
+      const resumable = code === 4015 || (typeof code === 'number' && code < 4000);
+      this.emit('voice_lost', {
+        reason: 'voice gateway closed (' + String(code) + (resumable ? ', resumable' : '') + ')',
+        resumable: !!resumable,
+      });
+      this.resetConnection();
+    };
+    // Identify immediately on open (before HELLO arrives — the voice gateway
+    // accepts it and then sends the hello with the heartbeat interval).
+    const open = () => {
+      if (gen !== this.voiceWsGen) return;
+      this.sendVoice(0, {
+        server_id: this.target ? this.target.guildId : '',
+        user_id: this.selfId,
+        session_id: this.sessionId,
+        token: this.voiceToken,
+      });
+      this.emit('voice_state', { stage: 'voice-identified' });
+    };
+    if (typeof this.voiceWs.addEventListener === 'function') this.voiceWs.addEventListener('open', open);
+    else this.voiceWs.onopen = open;
+  }
+
+  onVoicePacket(msg) {
+    const { op, d } = msg;
+    switch (op) {
+      case 8: // HELLO
+        this.startVoiceHeartbeat(d && d.heartbeat_interval);
+        return;
+      case 6: // HeartbeatAck
+        this.voiceHbAcked = true;
+        return;
+      case 2: // Ready: { ip, port, ssrc, modes } — start UDP + discovery
+        this.ssrc = Number(d && d.ssrc) || randomNBit(32);
+        this.rtpSequence = randomNBit(16);
+        this.rtpTimestamp = randomNBit(32);
+        this.rtpCounter = 0;
+        this.endpointIp = String((d && d.ip) || '');
+        this.endpointPort = Number((d && d.port) || 0);
+        this.modesOffered = Array.isArray(d && d.modes) ? d.modes : [];
+        this.emit('voice_state', { stage: 'udp-discovery' });
+        this.startUdp();
+        return;
+      case 4: // SessionDescription: { mode?, secret_key, ... } — encryption up
+        this.mode = String((d && d.mode) || '') || pickMode(this.modesOffered);
+        try { this.secretKey = toSecretKey(d && d.secret_key); }
+        catch (e) { this.warn(String((e && e.message) || e)); return; }
+        if (!this.secretKey || this.secretKey.length < 32) {
+          this.warn('session secret_key is too short (' + (this.secretKey ? this.secretKey.length : 0) + ' bytes)');
+          return;
+        }
+        this.state = 'ready';
+        this.clearJoinTimeout();
+        this.emit('voice_ready', {
+          channelId: this.target ? this.target.channelId : '',
+          guildId: this.target ? this.target.guildId : '',
+          ssrc: this.ssrc,
+          mode: this.mode,
+          endpoint: this.endpoint,
+          localIp: this.localIp,
+          localPort: this.localPort,
+        });
+        this.drainSpeakQueue();
+        return;
+      default:
+        // Speaking(5), ClientsConnect(12), ClientDisconnect(13), DAVE(21+):
+        // nothing the sender side needs to act on.
+        return;
+    }
+  }
+
+  sendVoice(op, d) {
+    if (this.voiceWs && this.voiceWs.readyState === 1) {
+      try { this.voiceWs.send(JSON.stringify({ op, d })); } catch { /* a close follows */ }
+    }
+  }
+
+  startVoiceHeartbeat(interval) {
+    this.clearVoiceHeartbeat();
+    this.voiceHbAcked = true;
+    const ms = Number(interval) > 0 ? Number(interval) : 45000;
+    const beatOnce = () => {
+      if (this.state === 'idle' || this.state === 'leaving') return;
+      if (!this.voiceHbAcked) {
+        this.emit('voice_lost', { reason: 'voice gateway heartbeat not acknowledged' });
+        this.resetConnection();
+        return;
+      }
+      this.voiceHbAcked = false;
+      this.sendVoice(3, { d: this.now() });
+      this.voiceHbTimer = this.schedule(beatOnce, ms);
+    };
+    this.voiceHbTimer = this.schedule(beatOnce, ms);
+  }
+
+  clearVoiceHeartbeat() {
+    if (this.voiceHbTimer && typeof this.voiceHbTimer.clear === 'function') { try { this.voiceHbTimer.clear(); } catch {} }
+    else if (this.voiceHbTimer && typeof this.voiceHbTimer.cancel === 'function') { try { this.voiceHbTimer.cancel(); } catch {} }
+    this.voiceHbTimer = null;
+  }
+
+  // --------------------------------------------------------------------- UDP
+  startUdp() {
+    if (!this.endpointIp || !this.endpointPort) {
+      this.emit('voice_lost', { reason: 'voice Ready payload lacked ip/port' });
+      this.resetConnection();
+      return;
+    }
+    this.udp = this.createSocket();
+    this.udp.on('error', (e) => this.warn('udp error: ' + String((e && e.message) || e)));
+    this.udp.on('message', (buf) => {
+      const found = parseDiscoveryResponse(buf);
+      if (!found) return;
+      this.clearDiscoveryTimeout();
+      this.localIp = found.ip;
+      this.localPort = found.port;
+      this.selectProtocol();
+    });
+    // Keep-alive: 8-byte counter packet every 5 s (Discord drops silent sockets).
+    const keepAliveOnce = () => {
+      if (!this.udp || this.state === 'idle' || this.state === 'leaving') return;
+      try { this.udp.send(makeKeepalivePacket(this.keepAliveCounter), this.endpointPort, this.endpointIp); } catch { /* socket is gone */ }
+      this.keepAliveCounter = (this.keepAliveCounter + 1) & 0xffffffff;
+      this.keepAliveTimer = this.schedule(keepAliveOnce, 5000);
+    };
+    this.keepAliveTimer = this.schedule(keepAliveOnce, 5000);
+    this.udp.send(makeDiscoveryPacket(this.ssrc), this.endpointPort, this.endpointIp);
+    this.discoveryTimeout = this.schedule(() => {
+      if (this.state === 'ready') return;
+      this.emit('voice_lost', { reason: 'IP discovery timed out' });
+      this.resetConnection();
+    }, 10000);
+  }
+
+  clearDiscoveryTimeout() {
+    if (this.discoveryTimeout && typeof this.discoveryTimeout.clear === 'function') { try { this.discoveryTimeout.clear(); } catch {} }
+    this.discoveryTimeout = null;
+  }
+
+  clearJoinTimeout() {
+    if (this.joinTimeout && typeof this.joinTimeout.clear === 'function') { try { this.joinTimeout.clear(); } catch {} }
+    this.joinTimeout = null;
+  }
+
+  selectProtocol() {
+    const mode = pickMode(this.modesOffered);
+    this.mode = mode;
+    this.sendVoice(1, { protocol: 'udp', data: { address: this.localIp, port: this.localPort, mode } });
+    this.emit('voice_state', { stage: 'protocol-selected', mode });
+  }
+
+  // ------------------------------------------------------------------ speak
+  // Queue one utterance; plays start as soon as the connection is ready.
+  speak({ id, wavBase64 } = {}) {
+    const utterance = { id: String(id || ('s' + Date.now())), wavBase64: String(wavBase64 || '') };
+    if (!utterance.wavBase64) throw new Error('speak needs wavBase64');
+    if (this.state !== 'ready') {
+      throw new Error('not in a voice channel yet (state: ' + this.state + ') — join first');
+    }
+    this.speakQueue.push(utterance);
+    this.drainSpeakQueue();
+  }
+
+  drainSpeakQueue() {
+    if (this.speaking || !this.speakQueue.length || this.state !== 'ready') return;
+    const item = this.speakQueue.shift();
+    this.speaking = true;
+    this.playUtterance(item).catch((e) => {
+      this.emit('speech_failed', { id: item.id, error: String((e && e.message) || e) });
+      this.speaking = false;
+      this.drainSpeakQueue();
+    });
+  }
+
+  async playUtterance(item) {
+    const wav = Buffer.from(item.wavBase64, 'base64');
+    const parsed = parseWav(wav);
+    const pcm = toMono48k(parsed);
+    const frames = splitFrames(pcm);
+    let opus;
+    try { opus = this.loadOpus(); } catch (e) {
+      throw new Error('Opus encoder unavailable: ' + String((e && e.message) || e));
+    }
+    const packets = [];
+    try {
+      for (const frame of frames) packets.push(opus.encode(frame, FRAME_SAMPLES));
+    } finally {
+      if (typeof opus.delete === 'function') { try { opus.delete(); } catch {} }
+    }
+    // Encode one silent frame for the tail so the last word does not clip
+    // when the speaking state flips off.
+    const silentFrame = (() => {
+      try {
+        const o = this.loadOpus();
+        try { return o.encode(Buffer.alloc(FRAME_SAMPLES * 2), FRAME_SAMPLES); }
+        finally { if (typeof o.delete === 'function') { try { o.delete(); } catch {} } }
+      } catch { return Buffer.alloc(0); }
+    })();
+    const all = packets.concat(Array.from({ length: TAIL_SILENT_FRAMES }, () => silentFrame));
+    this.emit('speech_started', { id: item.id });
+    this.sendVoice(5, { speaking: 1, delay: 0, ssrc: this.ssrc });
+    const startAt = this.now() + 120; // small lead so the first frame is never late
+    for (let i = 0; i < all.length; i++) {
+      const at = startAt + i * FRAME_MS;
+      const wait = Math.max(0, at - this.now());
+      await new Promise((resolve) => { this.schedule(resolve, wait); });
+      this.sendRtpFrame(all[i]);
+    }
+    this.sendVoice(5, { speaking: 0, delay: 0, ssrc: this.ssrc });
+    this.emit('speech_done', {
+      id: item.id,
+      frames: packets.length,
+      durationMs: Math.round(pcm.length / 48), // 48 samples per ms at 48 kHz
+    });
+    this.speaking = false;
+    this.drainSpeakQueue();
+  }
+
+  sendRtpFrame(opusFrame) {
+    if (!this.udp || !this.secretKey) return;
+    const header = buildRtpHeader({
+      sequence: this.rtpSequence,
+      timestamp: this.rtpTimestamp,
+      ssrc: this.ssrc,
+    });
+    const packet = encryptAudioPacket({
+      mode: this.mode,
+      key: this.secretKey,
+      header,
+      payload: opusFrame,
+      counter: this.rtpCounter,
+    });
+    try { this.udp.send(packet, this.endpointPort, this.endpointIp); }
+    catch (e) { this.warn('rtp send failed: ' + String((e && e.message) || e)); }
+    this.rtpSequence = (this.rtpSequence + 1) & 0xffff;
+    this.rtpTimestamp = (this.rtpTimestamp + 960) >>> 0;
+    this.rtpCounter = (this.rtpCounter + 1) & 0xffffffff;
+  }
+
+  // ------------------------------------------------------------------- leave
+  leave() {
+    if (this.state === 'idle') { this.emit('voice_left', {}); return; }
+    this.state = 'leaving';
+    // Tell the main gateway we left the channel, then tear everything down.
+    this.sendMain(4, { guild_id: this.target ? this.target.guildId : '', channel_id: null, self_mute: false, self_deaf: false });
+    this.resetConnection();
+    this.emit('voice_left', {});
+  }
+
+  resetConnection() {
+    this.clearMainHeartbeat();
+    this.clearVoiceHeartbeat();
+    this.clearDiscoveryTimeout();
+    this.clearJoinTimeout();
+    if (this.keepAliveTimer && typeof this.keepAliveTimer.clear === 'function') { try { this.keepAliveTimer.clear(); } catch {} }
+    this.keepAliveTimer = null;
+    this.mainWsGen += 1;
+    this.voiceWsGen += 1;
+    try { if (this.mainWs) this.mainWs.close(); } catch {}
+    try { if (this.voiceWs) this.voiceWs.close(); } catch {}
+    try { if (this.udp) this.udp.close(); } catch {}
+    this.mainWs = null;
+    this.voiceWs = null;
+    this.udp = null;
+    this.target = null;
+    this.sessionId = '';
+    this.voiceToken = '';
+    this.endpoint = '';
+    this.mode = '';
+    this.secretKey = null;
+    this.speakQueue = [];
+    this.speaking = false;
+    this.state = 'idle';
+  }
+}
+
+// --- NDJSON child loop (only when run directly, not when imported) -----------
+
+const { resolve } = require('node:path');
+const isMain = !!process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+
+if (isMain) {
+  let conn = null;
+  const rl = createInterface({ input: process.stdin });
+  rl.on('line', (line) => {
+    const trimmed = String(line).trim();
+    if (!trimmed) return;
+    const cap = trimmed.startsWith('{') && /"cmd"\s*:\s*"speak"/.test(trimmed) ? MAX_SPEAK_LINE : MAX_CONTROL_LINE;
+    if (trimmed.length > cap) { out({ event: 'warn', text: 'control line exceeds ' + cap + ' bytes; ignored' }); return; }
+    let cmd;
+    try { cmd = JSON.parse(trimmed); } catch { out({ event: 'warn', text: 'control line is not JSON' }); return; }
+    (async () => {
+      try {
+        if (!conn) {
+          conn = new VoiceConnection({
+            token: String(cmd.token || process.env.DISCORD_TOKEN || ''),
+            selfId: String(cmd.selfId || process.env.DISCORD_SELF_ID || ''),
+            apiBase: process.env.DISCORD_API_BASE || API,
+            onEvent: out,
+          });
+          out({ event: 'hello', nodeVersion: process.versions.node });
+        }
+        switch (cmd.cmd) {
+          case 'arm':
+            await conn.arm({ token: cmd.token, selfId: cmd.selfId });
+            break;
+          case 'join':
+            await conn.join({ channelId: cmd.channelId, guildId: cmd.guildId });
+            break;
+          case 'speak':
+            conn.speak({ id: cmd.id, wavBase64: cmd.wavBase64 });
+            break;
+          case 'leave':
+            conn.leave();
+            break;
+          default:
+            out({ event: 'warn', text: 'unknown cmd: ' + String(cmd.cmd) });
+        }
+      } catch (e) {
+        out({ event: 'warn', text: String((e && e.message) || e) });
+      }
+    })();
+  });
+  rl.on('close', () => {
+    try { if (conn) conn.leave(); } catch {}
+    process.exit(0);
+  });
+}

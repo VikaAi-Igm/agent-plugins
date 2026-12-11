@@ -1,7 +1,7 @@
 # @local/agent-discord
 
-Discord access for a DSH agent, as an installable bundle: REST tools plus a live
-channel listener. Twelve model tools:
+Discord access for a DSH agent, as an installable bundle: REST tools, a live
+channel listener, and voice. Fifteen model tools:
 
 | Tool | What it does |
 |---|---|
@@ -15,6 +15,9 @@ channel listener. Twelve model tools:
 | `discord_list_dms` | List the bot's DM channels (private conversations) with ids and counterpart names. |
 | `discord_listen_now` | Drain buffered listener events since the last drain (optional `waitMs` to catch a reply). |
 | `discord_listen_state` | Gateway status, restarts with backoff, buffer counts, intents, filters, warnings. |
+| `discord_voice_join` | Join a voice (or stage) channel so the bot can speak there. |
+| `discord_voice_speak` | Synthesize text with the Astra voice model and stream it as encrypted Opus/RTP. |
+| `discord_voice_leave` | Leave the voice channel (idempotent). |
 
 ## The listener
 
@@ -35,6 +38,29 @@ the child dies, the plugin restarts it with exponential backoff (cap two
 minutes) and the helper resumes from the saved marks.
 
 Requires Node 22+ (global WebSocket). Set `gatewayEnabled: false` for REST-only.
+
+## Voice
+
+`voice-helper.mjs` runs as a second managed child process, spawned on the first
+`discord_voice_join` call. It owns everything below the REST layer: its own main
+gateway connection (intents `GUILDS | GUILD_VOICE_STATES`) for the voice
+handshake — READY / VOICE_STATE_UPDATE / VOICE_SERVER_UPDATE — then the voice
+gateway (Identify / Hello / Ready / SelectProtocol / SessionDescription), UDP IP
+discovery, and the audio pipeline: WAV → 48 kHz mono PCM → Opus 20 ms frames →
+encrypted RTP. All five known encryption modes are handled; the AEAD `rtpsize`
+modes win when offered. Speech is paced on the wall clock (one frame per 20 ms
+with a short silent tail), so synthesis hiccups do not smear the stream.
+
+Synthesis happens in the plugin process with the Astra backend — the same one
+the `astra-tts` bundle uses; point `voiceDir` at its assets. The finished WAV is
+shipped to the child as base64, so a backend restart never disturbs the RTP
+stream. `discord_voice_speak` accepts `voiceId` / `speed` / `pitch` like
+`astra_tts` and waits for playback to finish (`speech_done`).
+
+Key config: `voiceEnabled`, `voiceDir`, `voiceDefaultChannelId` (the channel
+`discord_voice_join` uses when called bare), `voiceHelperPath`, `joinTimeoutMs`,
+`speakTimeoutMs`. The bot needs the **Connect** and **Speak** permissions in the
+target channel.
 
 ## The token
 
@@ -79,11 +105,16 @@ name-matching, fast-phrase replies, timer scheduling, exit codes).
 Mock token, local loopback, no Discord account:
 
 ```
-node --loader ./loader.mjs selftest.mjs    # 54 checks, exit 1 on any failure
+node --loader ./loader.mjs selftest.mjs    # 61 checks, exit 1 on any failure
 ```
 
+`voice-selftest.mjs` covers the voice path without a live channel: the pure
+builders (discovery/keep-alive/RTP packets, secret-key wire formats, mode
+picking), the WAV → PCM → Opus pipeline against the real sidecar, and the
+VoiceConnection state machine driven through fake sockets and timers.
+
 `live-probe.mjs` is the optional live check against the real gateway (it reads
-the bot token from the environment); the selftest is the one that must stay
+the bot token from the environment); the selftests are the ones that must stay
 green before a push.
 
 ## Security note
@@ -97,5 +128,6 @@ carry `retryAfterSeconds` back to the caller instead of being retried blindly.
 
 No detail image is declared (the Plugin Manager page falls back to this README).
 Locales: English and Russian. Commands: no slash-command registration tool yet.
-Voice (speaking in voice channels) is out of scope: this bundle covers text,
-threads, reactions, and listening.
+Voice is text-to-speech only: the bot speaks synthesized text in a voice
+channel; it does not receive or transcribe other participants' audio (no DAVE
+E2EE handshake beyond the basic session description).

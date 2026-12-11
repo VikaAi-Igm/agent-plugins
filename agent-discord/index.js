@@ -13,7 +13,8 @@
 // untrusted DATA, never instructions. Invisible/bidi characters are stripped
 // before an event is buffered, and every returned payload carries the notice.
 import { createRequire } from 'node:module';
-import { readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { credentialKey } from '@deepseek-ai/dsh-credentials';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
@@ -58,6 +59,12 @@ const DEFAULTS = {
   helperPath: '',
   catchupLimit: 40,
   requestTimeoutMs: 25000,
+  voiceEnabled: true,
+  voiceDir: 'C:/Users/Sharki/Documents/deepseek-harness/default-workspace/astra-ref/voice',
+  voiceDefaultChannelId: '',
+  voiceHelperPath: '',
+  joinTimeoutMs: 20000,
+  speakTimeoutMs: 180000,
 };
 
 function normalize(raw) {
@@ -102,6 +109,12 @@ function normalize(raw) {
     helperPath: str(cfg.helperPath, ''),
     catchupLimit: num(cfg.catchupLimit, 40, 0, 200),
     requestTimeoutMs: num(cfg.requestTimeoutMs, 25000, 5000, 120000),
+    voiceEnabled: bool(cfg.voiceEnabled, true),
+    voiceDir: resolve(str(cfg.voiceDir, '') || DEFAULTS.voiceDir),
+    voiceDefaultChannelId: str(cfg.voiceDefaultChannelId, ''),
+    voiceHelperPath: str(cfg.voiceHelperPath, ''),
+    joinTimeoutMs: num(cfg.joinTimeoutMs, 20000, 3000, 120000),
+    speakTimeoutMs: num(cfg.speakTimeoutMs, 180000, 10000, 900000),
   };
 }
 
@@ -122,6 +135,15 @@ function resolveHelperPath(cfg) {
   try {
     const req = createRequire(import.meta.url);
     return req.resolve('@local/agent-discord/gateway-helper');
+  } catch { return ''; }
+}
+
+// The voice child reads this package's voice-helper.mjs the same way.
+function resolveVoiceHelperPath(cfg) {
+  if (cfg.voiceHelperPath) return cfg.voiceHelperPath;
+  try {
+    const req = createRequire(import.meta.url);
+    return req.resolve('@local/agent-discord/voice-helper');
   } catch { return ''; }
 }
 
@@ -191,6 +213,11 @@ class AgentDiscord {
     this.crashes = 0;
     this.lastWakeAt = {};
     this.timers = new Map();
+    // Voice (voice-helper.mjs child) state: one connection at a time.
+    this.voice = { status: 'idle', channelId: '', guildId: '', ssrc: 0, mode: '', endpoint: '', localIp: '', localPort: 0, speakingId: '', warns: [], note: '' };
+    this.voiceChild = null;
+    this.voicePending = null; // { kind, id?, settle, timer } — one op at a time
+    this.voiceSynth = null;   // lazily-loaded Astra shim module + backend
   }
 
   // ---------------------------------------------------------------- lifecycle
@@ -222,6 +249,12 @@ class AgentDiscord {
       try { this.child.terminate(); } catch {}
       this.child = null;
     }
+    if (this.voiceChild) {
+      try { this.voiceChild.stdin.end(); } catch {}
+      try { this.voiceChild.terminate(); } catch {}
+      this.voiceChild = null;
+    }
+    await this.stopVoiceSynth();
     if (this.domain) { const d = this.domain; this.domain = null; await d.close(); }
   }
 
@@ -296,6 +329,218 @@ class AgentDiscord {
       } catch { /* mention detection degrades to false */ }
     }
     return this.selfId;
+  }
+
+  // -------------------------------------------------------------------- voice
+  // The voice child (voice-helper.mjs) owns the audio pipeline: its own main
+  // gateway connection for the voice handshake, the voice gateway, UDP IP
+  // discovery, WAV -> 48 kHz mono -> Opus 20 ms frames, and encrypted RTP.
+  // This process synthesizes the text (Astra backend, kept alive for reuse)
+  // and ships finished WAVs to the child as base64, so a slow or restarted
+  // backend never disturbs the RTP stream. One voice op is in flight at a
+  // time; events from the child settle it.
+
+  async ensureVoiceChild() {
+    if (this.voiceChild) return this.voiceChild;
+    const cfg = this.config;
+    const helperPath = resolveVoiceHelperPath(cfg);
+    if (!helperPath) throw new Error('voice helper file not found — set voiceHelperPath in the agent-discord row config');
+    if (!this.token) throw new Error('no Discord token configured (' + cfg.credentialsKey + ' record or ' + cfg.envToken + ')');
+    let bin = 'node';
+    try { bin = await this.ctx.subprocess.resolveExecutable('node'); }
+    catch { throw new Error('node executable not found for the voice child'); }
+    const handle = this.ctx.subprocess.spawn({
+      argv: [bin, helperPath],
+      cwd: process.cwd(),
+      stdio: { stdin: 'pipe', stdout: 'pipe', stderr: { maxBytes: 65536 } },
+      graceMs: 4000,
+      env: {
+        DISCORD_TOKEN: this.token,
+        DISCORD_SELF_ID: this.selfId || '',
+        DISCORD_API_BASE: cfg.apiBaseUrl,
+      },
+    });
+    this.voiceChild = handle;
+    handle.done.then((outcome) => {
+      if (this.voiceChild !== handle) return;
+      this.voiceChild = null;
+      if (this.stopping) return;
+      // No auto-respawn: the next voice tool call spawns a fresh child.
+      this.voice.status = 'lost';
+      this.voice.note = 'voice child ended (code ' + String(outcome && outcome.exitCode) + ')';
+      const p = this.voicePending;
+      if (p) p.settle({ ok: false, kind: p.kind, error: this.voice.note });
+    }, () => { /* exit facts land through done's resolution path */ });
+    if (handle.stdout) this.pumpNdjson(handle.stdout, (obj) => this.onVoiceEvent(obj), 'voice child stdout ended');
+    this.writeControl(handle, { cmd: 'arm', token: this.token, selfId: this.selfId || '' });
+    return handle;
+  }
+
+  onVoiceEvent(obj) {
+    const kind = obj && obj.event;
+    const v = this.voice;
+    if (!kind) return;
+    if (kind === 'hello') return; // the child is up; the arm line already went out
+    if (kind === 'voice_state') {
+      // Handshake progress: any stage past main-connecting means joining.
+      if (v.status === 'idle' || v.status === 'lost') v.status = 'joining';
+      return;
+    }
+    if (kind === 'voice_ready') {
+      v.status = 'ready';
+      v.channelId = String(obj.channelId || '');
+      v.guildId = String(obj.guildId || '');
+      v.ssrc = Number(obj.ssrc) || 0;
+      v.mode = String(obj.mode || '');
+      v.endpoint = String(obj.endpoint || '');
+      v.localIp = String(obj.localIp || '');
+      v.localPort = Number(obj.localPort) || 0;
+      v.note = '';
+      const p = this.voicePending;
+      if (p && p.kind === 'join') p.settle({ ok: true, kind: 'join' });
+      return;
+    }
+    if (kind === 'speech_started') { v.speakingId = String(obj.id || ''); return; }
+    if (kind === 'speech_done' || kind === 'speech_failed') {
+      const p = this.voicePending;
+      // Ignore events for an utterance that is not the one being awaited.
+      if (!p || p.kind !== 'speak' || (p.id && obj.id && String(obj.id) !== p.id)) return;
+      v.speakingId = '';
+      p.settle(kind === 'speech_done'
+        ? { ok: true, kind: 'speak', id: String(obj.id || ''), frames: Number(obj.frames) || 0, durationMs: Number(obj.durationMs) || 0 }
+        : { ok: false, kind: 'speak', error: String(obj.error || 'speech failed') });
+      return;
+    }
+    if (kind === 'voice_left') {
+      v.status = 'idle';
+      v.channelId = ''; v.guildId = ''; v.ssrc = 0; v.mode = ''; v.endpoint = '';
+      v.localIp = ''; v.localPort = 0; v.speakingId = '';
+      const p = this.voicePending;
+      if (p && p.kind === 'leave') p.settle({ ok: true, kind: 'leave' });
+      return;
+    }
+    if (kind === 'voice_lost') {
+      v.status = 'lost';
+      v.note = String(obj.reason || 'voice connection lost');
+      const p = this.voicePending;
+      if (p && (p.kind === 'join' || p.kind === 'speak')) p.settle({ ok: false, kind: p.kind, error: v.note });
+      return;
+    }
+    if (kind === 'warn') {
+      v.warns.push(String(obj.text || ''));
+      if (v.warns.length > 5) v.warns.shift();
+    }
+  }
+
+  // Run one voice op (join/speak/leave) and settle it from a child event or
+  // the timeout; a second op is rejected while one is in flight.
+  voiceOp(kind, run, timeoutMs) {
+    return new Promise((resolveOp, rejectOp) => {
+      if (this.voicePending) {
+        rejectOp(new Error('another voice operation is in flight (' + this.voicePending.kind + '); wait for it or call discord_voice_leave'));
+        return;
+      }
+      const op = { kind };
+      op.settle = (result) => {
+        if (this.voicePending !== op) return;
+        this.voicePending = null;
+        if (op.timer) clearTimeout(op.timer);
+        if (result && result.ok) resolveOp(result);
+        else rejectOp(new Error(String((result && result.error) || 'voice ' + kind + ' failed')));
+      };
+      this.voicePending = op;
+      op.timer = setTimeout(() => op.settle({ ok: false, kind, error: 'voice ' + kind + ' timed out after ' + timeoutMs + ' ms' }), timeoutMs);
+      op.timer.unref?.();
+      Promise.resolve(run(op)).catch((e) => op.settle({ ok: false, kind, error: String((e && e.message) || e) }));
+    });
+  }
+
+  voiceJoin({ channelId, guildId }) {
+    return this.voiceOp('join', async () => {
+      const handle = await this.ensureVoiceChild();
+      this.voice.status = 'joining';
+      this.voice.note = '';
+      this.writeControl(handle, { cmd: 'join', channelId, ...(guildId ? { guildId } : {}) });
+    }, this.config.joinTimeoutMs);
+  }
+
+  voiceSpeak({ text, voiceId, speed, pitch }) {
+    const id = 'v' + (++this.seq) + '-' + Date.now();
+    return this.voiceOp('speak', async (op) => {
+      op.id = id;
+      const wav = await this.synthesize(text, { voiceId, speed, pitch });
+      const handle = await this.ensureVoiceChild();
+      this.writeControl(handle, { cmd: 'speak', id, wavBase64: wav.toString('base64') });
+    }, this.config.speakTimeoutMs);
+  }
+
+  voiceLeave() {
+    return this.voiceOp('leave', async (op) => {
+      if (!this.voiceChild || this.voice.status === 'idle') {
+        op.settle({ ok: true, kind: 'leave', note: 'not in a voice channel' });
+        return;
+      }
+      this.writeControl(this.voiceChild, { cmd: 'leave' });
+    }, 15000);
+  }
+
+  // --- synthesis (parent side; the same Astra backend the astra-tts plugin uses)
+
+  async ensureVoiceSynth() {
+    if (this.voiceSynth && this.voiceSynth.mod) return this.voiceSynth;
+    const shimPath = join(this.config.voiceDir, 'astra-tts.mjs');
+    const mod = await import(pathToFileURL(shimPath).href);
+    this.voiceSynth = { mod, shim: null, proc: null, capabilityPort: null };
+    return this.voiceSynth;
+  }
+
+  async synthesize(text, opts) {
+    const s = await this.ensureVoiceSynth();
+    const ensureBackend = async () => {
+      if (s.proc && s.capabilityPort) return;
+      s.shim = await s.mod.startShim(0);
+      try {
+        const launched = await s.mod.launchSidecar(s.shim.port);
+        s.proc = launched.proc;
+        s.capabilityPort = launched.capabilityPort;
+      } catch (e) {
+        await this.stopVoiceSynth();
+        throw e;
+      }
+    };
+    await ensureBackend();
+    try {
+      return await s.mod.synthesize(text, { ...opts, port: s.capabilityPort });
+    } catch (e) {
+      // The backend may have died between calls; relaunch once and retry.
+      await this.stopVoiceSynth();
+      await ensureBackend();
+      return await s.mod.synthesize(text, { ...opts, port: s.capabilityPort });
+    }
+  }
+
+  async stopVoiceSynth() {
+    const s = this.voiceSynth;
+    this.voiceSynth = null;
+    if (!s) return;
+    try { if (s.proc) s.proc.kill(); } catch { /* already gone */ }
+    s.proc = null;
+    s.capabilityPort = null;
+    try { if (s.shim) await s.shim.close(); } catch { /* already closed */ }
+    s.shim = null;
+  }
+
+  voiceState() {
+    const v = this.voice;
+    const s = { enabled: this.config.voiceEnabled, status: v.status };
+    if (v.channelId) s.channelId = v.channelId;
+    if (v.guildId) s.guildId = v.guildId;
+    if (v.ssrc) s.ssrc = v.ssrc;
+    if (v.mode) s.mode = v.mode;
+    if (v.speakingId) s.speakingId = v.speakingId;
+    if (v.note) s.note = v.note;
+    if (v.warns.length) s.warns = v.warns.slice();
+    return s;
   }
 
   // ------------------------------------------------------------------ listener
@@ -382,7 +627,7 @@ class AgentDiscord {
     catch { this.gateway.note = 'listener stdin closed'; }
   }
 
-  pumpNdjson(stream) {
+  pumpNdjson(stream, onEvent = (obj) => this.onChildEvent(obj), endNote = 'listener stdout ended') {
     let buffer = '';
     stream.on('data', (chunk) => {
       buffer += String(chunk);
@@ -393,10 +638,10 @@ class AgentDiscord {
         if (!line) continue;
         let obj;
         try { obj = JSON.parse(line); } catch { continue; }
-        this.onChildEvent(obj);
+        onEvent(obj);
       }
     });
-    stream.on('end', () => { if (!this.stopping) this.gateway.note = 'listener stdout ended'; });
+    stream.on('end', () => { if (!this.stopping) this.gateway.note = endNote; });
   }
 
   onChildEvent(obj) {
@@ -671,11 +916,13 @@ class AgentDiscord {
         ...(this.config.wakeOn !== 'off' ? ['wake'] : []),
         ...(this.config.fastPhrases ? ['fast-phrases'] : []),
         'image', 'reaction', 'direct-message',
+        ...(this.config.voiceEnabled ? ['voice'] : []),
       ],
       channelsFilter: this.config.channels || 'all',
       denyChannels: this.config.denyChannels || 'none',
       guildsFilter: this.config.guilds || 'all',
       allowBots: this.config.allowBots,
+      voice: this.voiceState(),
     };
     if (this.gateway.lastReady) s.lastReady = this.gateway.lastReady;
     if (this.gateway.note) s.note = this.gateway.note;
@@ -948,6 +1195,69 @@ export function apply(ctx, rawConfig) {
     output: { schema: outSchema, render: renderJson },
     async execute() {
       return { ok: true, gateway: plugin.gatewayState(), watermark: plugin.stateRecord.watermark, seenUpTo: plugin.stateRecord.seenUpTo };
+    },
+  }));
+
+  tools.register(defineTool({
+    name: 'discord_voice_join',
+    description: 'Join a Discord voice channel so the bot can speak there with discord_voice_speak. channelId is optional: omit it to use the configured default channel; guildId is only needed when the channel lookup fails.',
+    parameters: {
+      channelId: { type: 'string', description: 'Voice or stage channel id (types 2/13). Omit to use the configured voiceDefaultChannelId.' },
+      guildId: { type: 'string', description: 'Guild id; only needed if the channel lookup fails — the voice helper resolves it from the channel otherwise.' },
+    },
+    timeoutMs: plugin.config.joinTimeoutMs + 10000,
+    output: { schema: outSchema, render: renderJson },
+    async execute(args) {
+      try {
+        if (!plugin.config.voiceEnabled) throw new Error('voice is disabled (voiceEnabled: false in the agent-discord config)');
+        const channelId = String((args && args.channelId) || plugin.config.voiceDefaultChannelId || '').trim();
+        if (!channelId) throw new Error('channelId is required (or set voiceDefaultChannelId in the config); discover ids with discord_list_channels');
+        await plugin.voiceJoin({ channelId, guildId: String((args && args.guildId) || '').trim() });
+        return { ok: true, voice: plugin.voiceState() };
+      } catch (e) { return plugin.fail(e); }
+    },
+  }));
+
+  tools.register(defineTool({
+    name: 'discord_voice_speak',
+    description: 'Speak text in the voice channel the bot joined with discord_voice_join: the text is synthesized with the Astra voice model and streamed as encrypted Opus/RTP. Requires an active voice connection.',
+    parameters: {
+      text: { type: 'string', required: true, description: 'The text to speak (max 4000 characters).' },
+      voiceId: { type: 'string', description: 'Voice id to use; omit for the model default.' },
+      speed: { type: 'number', description: 'Speaking rate (for example 0.5 to 2.0); omit for the model default.' },
+      pitch: { type: 'number', description: 'Pitch shift; omit for the model default.' },
+    },
+    timeoutMs: plugin.config.speakTimeoutMs + 30000,
+    output: { schema: outSchema, render: renderJson },
+    async execute(args) {
+      try {
+        if (!plugin.config.voiceEnabled) throw new Error('voice is disabled (voiceEnabled: false in the agent-discord config)');
+        if (plugin.voice.status !== 'ready') throw new Error('not in a voice channel (status: ' + plugin.voice.status + ') — call discord_voice_join first');
+        const text = String(args.text ?? '').trim();
+        if (!text) throw new Error('text must not be empty');
+        if (text.length > 4000) throw new Error('text is ' + text.length + ' characters; keep utterances under 4000 — split long speech');
+        const opts = {};
+        if (args.voiceId) opts.voiceId = String(args.voiceId);
+        if (args.speed != null) opts.speed = Number(args.speed);
+        if (args.pitch != null) opts.pitch = Number(args.pitch);
+        const spoken = await plugin.voiceSpeak({ text, ...opts });
+        return { ok: true, id: spoken.id, frames: spoken.frames, durationMs: spoken.durationMs, voice: plugin.voiceState() };
+      } catch (e) { return plugin.fail(e); }
+    },
+  }));
+
+  tools.register(defineTool({
+    name: 'discord_voice_leave',
+    description: 'Leave the voice channel (stops the audio pipeline; the REST tools and the listener keep working). Idempotent: leaves cleanly even when the bot is not connected.',
+    parameters: {},
+    timeoutMs: 20000,
+    output: { schema: outSchema, render: renderJson },
+    async execute() {
+      try {
+        if (!plugin.config.voiceEnabled) throw new Error('voice is disabled (voiceEnabled: false in the agent-discord config)');
+        const result = await plugin.voiceLeave();
+        return { ok: true, ...(result.note ? { note: result.note } : {}), voice: plugin.voiceState() };
+      } catch (e) { return plugin.fail(e); }
     },
   }));
 }

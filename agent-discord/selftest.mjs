@@ -2,9 +2,11 @@
 // и гоняет через него реальный код плагина (apply → регистрация инструментов →
 // REST-вызовы), плюс стаб-субпроцесс (фейковый gateway-ребёнок): команда arm,
 // NDJSON-события, фильтры ingest, watermarks и пер-канальное сохранение, wake,
-// коды выхода. Никакого настоящего Discord — токен мокрый, сеть локальная.
+// коды выхода, и голосовой путь (voice_join/voice_speak/voice_leave через
+// фейкового голосового ребёнка + настоящий синтез Astra). Никакого настоящего
+// Discord — токен мокрый, сеть локальная.
 // Живую проверку делай через live-probe.mjs (настоящий gateway, настоящий токен).
-// Запуск: node --loader ./loader.mjs selftest.mjs   (54 проверок, exit 1 при провале)
+// Запуск: node --loader ./loader.mjs selftest.mjs   (61 проверок, exit 1 при провале)
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve as resolvePath } from 'node:path';
@@ -48,6 +50,7 @@ const srv = createServer(async (req, res) => {
     { id: 'c1', name: 'general', type: 0, topic: 'main chat' },
     { id: 'c2', name: 'logs', type: 0, topic: null },
   ]);
+  if (m === 'GET' && /^\/channels\/[^/]+$/.test(p)) return send(200, { id: p.split('/').pop(), name: 'Voice Lounge', type: 2, guild_id: 'g1' });
   if (m === 'GET' && /^\/channels\/[^/]+\/messages$/.test(p)) {
     limitSeen.push(Number(url.searchParams.get('limit') || 0));
     return send(200, [
@@ -115,10 +118,12 @@ function makeCtx(opts = {}) {
       },
     },
     agents: { get: (id) => ({ id, followup: (msg) => wakeCalls.push(msg) }) },
-    subprocess: opts.gateway ? {
+    // Голосовые инструменты спавнят своего ребёнка через ту же subprocess-службу,
+    // поэтому стаб даёт её даже при выключенном gateway-листенере.
+    subprocess: {
       resolveExecutable: async (n) => '/fake-bin/' + n,
       spawn: (spec) => { const child = makeChild(); spawns.push({ spec, child }); return child; },
-    } : undefined,
+    },
   };
   return {
     ctx, registered, wakeCalls, spawns,
@@ -168,9 +173,9 @@ mod.apply(A.ctx, { apiBaseUrl: BASE + '/', gatewayEnabled: false });
 const stopA = await A.start();
 const toolA = (name) => A.registered.find((t) => t.name === name);
 
-await T('apply регистрирует ровно двенадцать инструментов discord_', () => {
+await T('apply регистрирует ровно пятнадцать инструментов discord_', () => {
   const names = A.registered.map((t) => t.name).sort().join(',');
-  const expected = ['discord_delete_message', 'discord_edit_message', 'discord_list_channels', 'discord_list_dms', 'discord_list_guilds', 'discord_listen_now', 'discord_listen_state', 'discord_post_image', 'discord_react', 'discord_read_messages', 'discord_send_message', 'discord_status'].join(',');
+  const expected = ['discord_delete_message', 'discord_edit_message', 'discord_list_channels', 'discord_list_dms', 'discord_list_guilds', 'discord_listen_now', 'discord_listen_state', 'discord_post_image', 'discord_react', 'discord_read_messages', 'discord_send_message', 'discord_status', 'discord_voice_join', 'discord_voice_leave', 'discord_voice_speak'].join(',');
   return names === expected || names;
 });
 
@@ -674,6 +679,105 @@ await T('fastPhrases=false отключает слой быстрых фраз (
 });
 const stopG = await G.start();
 await stopG();
+
+// H: голос — фейковый голосовой ребёнок: join → voice_ready, speak → WAV, leave
+const H = makeCtx({ gateway: true });
+mod.apply(H.ctx, { apiBaseUrl: BASE, gatewayEnabled: true, helperPath: HELPER });
+await H.start();
+await until(() => H.spawns.length === 1); // ребёнок-листенер
+const voiceTool = (name) => H.registered.find((t) => t.name === name);
+const joinPromise = voiceTool('discord_voice_join').execute({ channelId: 'vc1' });
+await until(() => H.spawns.length === 2); // голосовой ребёнок спавнится по первому voice_join
+const voiceChild = H.spawns[1].child;
+await until(() => voiceChild.written.length >= 2);
+
+await T('voice_join спавнит голосового ребёнка (voice-helper) и шлёт arm+join', () => {
+  const spec = H.spawns[1].spec;
+  const arm = JSON.parse(voiceChild.written[0]);
+  const joinLine = JSON.parse(voiceChild.written[1]);
+  return (spec.argv[1] === resolvePath(HERE, 'voice-helper.mjs') && spec.env.DISCORD_TOKEN === TOKEN &&
+    arm.cmd === 'arm' && arm.token === TOKEN &&
+    joinLine.cmd === 'join' && joinLine.channelId === 'vc1' && joinLine.guildId === undefined) ||
+    { argv: spec.argv, arm, joinLine };
+});
+
+voiceChild.emit({ event: 'voice_ready', channelId: 'vc1', guildId: 'g1', ssrc: 424242, mode: 'aead_xchacha20_poly1305_rtpsize', endpoint: 'vc1.voice.discord.media', localIp: '192.168.1.50', localPort: 50004 });
+const joinRes = await joinPromise;
+await T('voice_join дожидается voice_ready и отдаёт состояние канала', () => {
+  return (joinRes.ok === true && joinRes.voice.status === 'ready' && joinRes.voice.channelId === 'vc1' &&
+    joinRes.voice.guildId === 'g1' && joinRes.voice.ssrc === 424242 &&
+    joinRes.voice.mode === 'aead_xchacha20_poly1305_rtpsize') || joinRes;
+});
+
+const speakPromise = voiceTool('discord_voice_speak').execute({ text: 'Привет из самопроверки', speed: 1.1 });
+await until(() => voiceChild.written.length >= 3, 60000); // синтез Astra живёт в процессе плагина
+const speakLine = voiceChild.written.length >= 3
+  ? JSON.parse(voiceChild.written[2])
+  : { cmd: '(none)', id: '(none)', wavBase64: '' }; // синтез не успел/упал — T сообщит деталями
+if (voiceChild.written.length >= 3) {
+  voiceChild.emit({ event: 'speech_started', id: speakLine.id });
+  voiceChild.emit({ event: 'speech_done', id: speakLine.id, frames: 62, durationMs: 1240 });
+}
+const speakRes = await speakPromise;
+await T('voice_speak синтезирует WAV (Astra) и стримит его ребёнку, дожидаясь speech_done', () => {
+  const wav = Buffer.from(speakLine.wavBase64, 'base64');
+  return (speakLine.cmd === 'speak' && typeof speakLine.id === 'string' && speakLine.id.length > 0 &&
+    wav.length > 1000 && wav.toString('ascii', 0, 4) === 'RIFF' && wav.toString('ascii', 8, 12) === 'WAVE' &&
+    speakRes.ok === true && speakRes.frames === 62 && speakRes.durationMs === 1240) ||
+    { line: { cmd: speakLine.cmd, id: speakLine.id }, wavBytes: wav.length, speakRes };
+});
+
+const beforeLeave = voiceChild.written.length;
+const leavePromise = voiceTool('discord_voice_leave').execute({});
+await until(() => voiceChild.written.length > beforeLeave);
+voiceChild.emit({ event: 'voice_left' });
+const leaveRes = await leavePromise;
+await T('voice_leave шлёт команду leave и сбрасывает состояние канала', () => {
+  const leaveLine = JSON.parse(voiceChild.written[voiceChild.written.length - 1]);
+  return (leaveLine.cmd === 'leave' && leaveRes.ok === true && leaveRes.voice.status === 'idle' &&
+    leaveRes.voice.channelId === undefined && leaveRes.note === undefined) ||
+    { leaveLine, leaveRes };
+});
+const stopH = await H.start();
+await stopH();
+
+// H2: голос при выключенном листенере — дефолтный канал и guard-проверки
+const H2 = makeCtx({ gateway: false });
+mod.apply(H2.ctx, { apiBaseUrl: BASE, gatewayEnabled: false, voiceDefaultChannelId: 'vc-default' });
+await H2.start();
+await T('voice_speak без подключения отказывает, voice_leave в покое идемпотентен', async () => {
+  const sp = await H2.registered.find((t) => t.name === 'discord_voice_speak').execute({ text: 'hello' });
+  const lv = await H2.registered.find((t) => t.name === 'discord_voice_leave').execute({});
+  return (sp.ok === false && /not in a voice channel/.test(sp.error) &&
+    lv.ok === true && /not in a voice channel/.test(lv.note || '') && lv.voice.status === 'idle') || { sp, lv };
+});
+const joinDefault = H2.registered.find((t) => t.name === 'discord_voice_join').execute({});
+await until(() => H2.spawns.length === 1);
+const voiceChild2 = H2.spawns[0].child;
+await until(() => voiceChild2.written.length >= 2);
+voiceChild2.emit({ event: 'voice_ready', channelId: 'vc-default', guildId: 'g1', ssrc: 7, mode: 'xsalsa20_poly1305', endpoint: 'e.discord.media', localIp: '10.0.0.1', localPort: 1 });
+const joinDefaultRes = await joinDefault;
+await T('voice_join без channelId берёт voiceDefaultChannelId из конфига', () => {
+  const j = JSON.parse(voiceChild2.written[1]);
+  return (j.cmd === 'join' && j.channelId === 'vc-default' &&
+    joinDefaultRes.ok === true && joinDefaultRes.voice.channelId === 'vc-default') || { j, joinDefaultRes };
+});
+const stopH2 = await H2.start();
+await stopH2();
+
+// I: voiceEnabled false — голосовые инструменты гаснут
+const I = makeCtx({ gateway: false });
+mod.apply(I.ctx, { apiBaseUrl: BASE, gatewayEnabled: false, voiceEnabled: false });
+await I.start();
+await T('voiceEnabled false гасит голосовые инструменты (ребёнок не спавнится)', async () => {
+  const r = await I.registered.find((t) => t.name === 'discord_voice_join').execute({ channelId: 'vc1' });
+  const s = await I.registered.find((t) => t.name === 'discord_listen_state').execute({});
+  return (r.ok === false && /voice is disabled/.test(r.error) && I.spawns.length === 0 &&
+    s.gateway.voice.enabled === false && !s.gateway.capabilities.includes('voice')) ||
+    { r, spawns: I.spawns.length };
+});
+const stopI = await I.start();
+await stopI();
 
 // -------------------------------------------------------------------- итог
 await stopA();
