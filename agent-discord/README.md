@@ -1,7 +1,7 @@
 # @local/agent-discord
 
 Discord access for a DSH agent, as an installable bundle: REST tools plus a live
-channel listener. Ten model tools:
+channel listener. Twelve model tools:
 
 | Tool | What it does |
 |---|---|
@@ -11,6 +11,8 @@ channel listener. Ten model tools:
 | `discord_read_messages` | Recent messages of a channel or thread, straight from Discord. |
 | `discord_send_message` | Post to a channel; for a forum channel pass `name` and it posts as a new thread (Discord rejects plain posts to forums). |
 | `discord_edit_message` / `discord_delete_message` / `discord_react` | Fix, remove, or react to the bot's own messages. |
+| `discord_post_image` | Upload a file (image/audio/video/document) from a local path or http(s) URL with an optional caption. |
+| `discord_list_dms` | List the bot's DM channels (private conversations) with ids and counterpart names. |
 | `discord_listen_now` | Drain buffered listener events since the last drain (optional `waitMs` to catch a reply). |
 | `discord_listen_state` | Gateway status, restarts with backoff, buffer counts, intents, filters, warnings. |
 
@@ -48,9 +50,41 @@ Row config covers filters (`channels`, `denyChannels`, `guilds`), bot traffic
 `listenOwnMessages`, `catchupLimit`, `bufferMax`, `wakeOn`, `requestTimeoutMs`,
 intents per bit, and `helperPath` (point it at your own copy of the helper to
 customize the listener; the default resolves the file from this package).
+
+Borrowed-from-Astra extras:
+
+- **Wake tuning** — `wakeCooldownMs` suppresses repeat wakes for the same
+  channel+author within the window; `wakeNames` (array or CSV) lists names that
+  wake the agent without a mention; `wakeSensitivity` (`strict` / `normal` /
+  `fuzzy`) sets how loosely a name must match.
+- **Fast phrases (no model call)** — with `fastPhrases`, messages starting with
+  `fastPhrasePrefix` (default `!`) are answered straight from the plugin:
+  `!ping`, `!help`, `!timer <duration> <label>`, `!remind <duration> <label>`
+  (durations like `30s`, `5m`, `1h30m`). Unknown commands fall through to the agent.
+- **Safety schema** — `safety.stripInvisibleChars`, `safety.flagInjectionPatterns`,
+  and `safety.maxWakeBodyChars` (clamp the wake body length, 200–4000).
 REST shape lives in `index.js`, socket logic in `gateway-helper.mjs` (it runs
 standalone: `node gateway-helper.mjs`, then paste a control line with the
 token).
+
+## Testing without live Discord
+
+`selftest.mjs` runs a mock Discord REST hub in-process and drives the real
+plugin code through it: tool registration and output-schema shape, REST
+mappings and limit clamps, the 401 rate-limit mapping, config normalization,
+the storage validators, and the listener pipeline end to end (control arm
+line, NDJSON events, invisible-character stripping, injection flagging, the
+own-message filter, per-channel watermark persistence, wake with cooldown and
+name-matching, fast-phrase replies, timer scheduling, exit codes).
+Mock token, local loopback, no Discord account:
+
+```
+node --loader ./loader.mjs selftest.mjs    # 54 checks, exit 1 on any failure
+```
+
+`live-probe.mjs` is the optional live check against the real gateway (it reads
+the bot token from the environment); the selftest is the one that must stay
+green before a push.
 
 ## Security note
 

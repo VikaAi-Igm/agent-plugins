@@ -23,6 +23,15 @@
         guilds: ''
         bufferMax: 200
         wakeOn: 'off'
+        wakeCooldownMs: 1000
+        wakeNames: []
+        wakeSensitivity: 'normal'
+        fastPhrases: true
+        fastPhrasePrefix: '!'
+        safety:
+          stripInvisibleChars: true
+          flagInjectionPatterns: true
+          maxWakeBodyChars: 1800
         agentId: ''
         helperPath: ''
         catchupLimit: 40

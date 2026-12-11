@@ -1,8 +1,39 @@
+// live-probe для @local/agent-discord: поднимает gateway-helper.mjs как живой
+// дочерний процесс и печатает сводку событий (hello/ready/message/warn/closed).
+// Переносим: ни путей, ни токенов, ни id на диске — всё из окружения или аргументов.
+//
+// Запуск (Node 22+):
+//   set DISCORD_BOT_TOKEN=<токен бота>
+//   [set DISCORD_SELF_ID=<id бота>]  [set DISCORD_CHANNELS=<id1,id2>]
+//   [set DISCORD_DENY_CHANNELS=<id>] [set CATCHUP_LIMIT=6] [set GW_STATE=<путь state.json>]
+//   node live-probe.mjs
+// Токен в вывод не печатается.
 import { spawn } from 'node:child_process';
-import { readFileSync } from 'node:fs';
-const CFG = JSON.parse(readFileSync('C:/Users/gizga/Assistant/.discord/config.json', 'utf8'));
-const st = JSON.parse(readFileSync('C:/Users/gizga/Assistant/.discord/gw-state.json', 'utf8'));
-const child = spawn(process.execPath, ['C:/Users/gizga/Assistant/agent-plugins/agent-discord/gateway-helper.mjs'], { stdio: ['pipe', 'pipe', 'pipe'] });
+import { readFileSync, existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, resolve } from 'node:path';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const token = process.env.DISCORD_BOT_TOKEN || process.env.DISCORD_TOKEN || '';
+if (!token) {
+  console.error('нужен токен бота: задайте DISCORD_BOT_TOKEN (или DISCORD_TOKEN) в окружении');
+  process.exit(1);
+}
+
+let state = {};
+const gwStatePath = process.env.GW_STATE || '';
+if (gwStatePath) {
+  if (existsSync(gwStatePath)) {
+    try { state = JSON.parse(readFileSync(gwStatePath, 'utf8').replace(/^\uFEFF/, '')); }
+    catch (e) { console.error('GW_STATE не читается как JSON: ' + (e && e.message || e)); process.exit(1); }
+  } else {
+    console.error('GW_STATE указывает на отсутствующий файл: ' + gwStatePath);
+    process.exit(1);
+  }
+}
+
+const child = spawn(process.execPath, [resolve(here, 'gateway-helper.mjs')], { stdio: ['pipe', 'pipe', 'pipe'] });
+
 const events = [];
 let buffer = '';
 child.stdout.on('data', (buf) => {
@@ -17,10 +48,20 @@ child.stdout.on('data', (buf) => {
 });
 let errBuf = '';
 child.stderr.on('data', (buf) => { errBuf += String(buf); });
-child.stdin.write(JSON.stringify({ token: CFG.token, selfId: '1543692270748831844', catchupLimit: 6, state: st, channels: '1543695951041011884' }) + '\n');
+
+child.stdin.write(JSON.stringify({
+  token,
+  selfId: process.env.DISCORD_SELF_ID || '',
+  catchupLimit: Number(process.env.CATCHUP_LIMIT || 6),
+  state,
+  channels: process.env.DISCORD_CHANNELS || '',
+}) + '\n');
+
+// демонстрация мягкой доставки фильтра (применится после следующего реконнекта)
 setTimeout(() => {
-  child.stdin.write('{"denyChannels":"1577460274804559872"}\n');
+  child.stdin.write(JSON.stringify({ denyChannels: process.env.DISCORD_DENY_CHANNELS || '' }) + '\n');
 }, 8000);
+
 setTimeout(() => {
   child.stdin.end();
   setTimeout(() => {
@@ -40,4 +81,4 @@ setTimeout(() => {
     console.log('строк stderr: ' + errBuf.trim().split('\n').filter(Boolean).length + ' | событий закрытия: ' + closed.length);
     process.exitCode = hello && ready ? 0 : 1;
   }, 1500);
-}, 20000);
+}, Number(process.env.PROBE_SECONDS || 20) * 1000);

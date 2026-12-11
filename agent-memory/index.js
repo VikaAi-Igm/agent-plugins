@@ -39,10 +39,14 @@ function renderMemory(_args, v) {
 
 const outSchema = {
   type: 'object',
+  // The dsh-tools author DSL requires an explicit openness flag on every
+  // object node (it is compiled synchronously inside defineTool). Memory
+  // results legitimately carry extra fields, so the objects stay open.
+  additionalProperties: true,
   properties: {
     ok: { type: 'boolean' },
     error: { type: 'string' },
-    data: { type: 'object' },
+    data: { type: 'object', additionalProperties: true },
   },
 };
 
