@@ -1,0 +1,9 @@
+{
+  "name": "@local/vika-browser-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": { ".": "./index.mjs", "./icon": "./icon.svg" },
+  "files": ["index.mjs", "cordis.patch.yml", "icon.svg"],
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}

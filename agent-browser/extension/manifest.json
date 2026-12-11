@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Vika Browser Control",
+  "version": "0.1.0",
+  "description": "Управление браузером Chrome для ИИ-ассистента Вики (MCP browser-control): навигация, чтение страницы, взаимодействие, табы, скриншоты, eval. Совмещает функционал паттернов T3rnel + Browser MCP.",
+  "permissions": ["tabs", "activeTab", "scripting", "storage", "tabGroups", "alarms"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ],
+  "action": {
+    "default_title": "Vika Browser Control — мост к ИИ"
+  }
+}

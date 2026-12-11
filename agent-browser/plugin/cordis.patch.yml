@@ -1,0 +1,9 @@
+# vika-browser-plugin — DSH-плагин для Chrome-расширения «Vika Browser Control» (MV3).
+# Мост WebSocket (:8472, localhost): плагин = сервер, расширение = клиент.
+# Тулзы browser_* шлют команды расширению через мост, расширение исполняет их в Chrome
+# (навигация, чтение страницы, взаимодействие, табы, скриншоты, eval) и возвращает результат.
+# Совмещает паттерны референсов T3rnel + Browser MCP.
+- insert:
+    - id: vika-browser-plugin
+      name: '@local/vika-browser-plugin'
+      config: {}
