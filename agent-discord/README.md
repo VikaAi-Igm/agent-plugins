@@ -11,6 +11,8 @@ channel listener. Ten model tools:
 | `discord_read_messages` | Recent messages of a channel or thread, straight from Discord. |
 | `discord_send_message` | Post to a channel; for a forum channel pass `name` and it posts as a new thread (Discord rejects plain posts to forums). |
 | `discord_edit_message` / `discord_delete_message` / `discord_react` | Fix, remove, or react to the bot's own messages. |
+| `discord_post_image` | Upload a file (image/audio/video/document) from a local path or http(s) URL with an optional caption. |
+| `discord_list_dms` | List the bot's DM channels (private conversations) with ids and counterpart names. |
 | `discord_listen_now` | Drain buffered listener events since the last drain (optional `waitMs` to catch a reply). |
 | `discord_listen_state` | Gateway status, restarts with backoff, buffer counts, intents, filters, warnings. |
 

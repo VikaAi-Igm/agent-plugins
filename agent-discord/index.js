@@ -647,6 +647,67 @@ export function apply(ctx, rawConfig) {
   }));
 
   tools.register(defineTool({
+    name: 'discord_post_image',
+    description: 'Upload and send a file (image, audio, video, document) to a channel with an optional caption. Accepts a local path or a direct http(s) URL.',
+    parameters: {
+      channelId: { type: 'string', required: true, description: 'Channel id.' },
+      pathOrUrl: { type: 'string', required: true, description: 'Local file path or direct http(s) URL of the file.' },
+      caption: { type: 'string', description: 'Optional caption text (max 2000 characters).' },
+    },
+    output: { schema: outSchema, render: renderJson },
+    async execute(args) {
+      try {
+        const channelId = plugin.targetChannel(args);
+        const src = String(args.pathOrUrl ?? '');
+        let bytes, filename;
+        if (/^https?:\/\//i.test(src)) {
+          const r = await fetch(src);
+          if (!r.ok) throw new Error('download failed: ' + r.status);
+          bytes = Buffer.from(await r.arrayBuffer());
+          filename = (src.split('/').pop() || 'file').split('?')[0];
+        } else {
+          const { readFile } = await import('node:fs/promises');
+          bytes = await readFile(src);
+          filename = src.split(/[\\/]/).pop() || 'file';
+        }
+        const fd = new FormData();
+        fd.append('file', new Blob([bytes]), filename);
+        if (args.caption) fd.append('content', String(args.caption).slice(0, 2000));
+        const res = await fetch('https://discord.com/api/v10/channels/' + encodeURIComponent(channelId) + '/messages', {
+          method: 'POST',
+          headers: { authorization: 'Bot ' + plugin.token },
+          body: fd,
+        });
+        if (!res.ok) throw new Error('discord ' + res.status + ': ' + (await res.text()).slice(0, 200));
+        const sent = await res.json();
+        return { ok: true, messageId: sent && sent.id, filename };
+      } catch (e) { return plugin.fail(e); }
+    },
+  }));
+
+  tools.register(defineTool({
+    name: 'discord_list_dms',
+    description: 'List the bot DM channels (private conversations), with ids and counterpart names.',
+    parameters: {},
+    output: { schema: outSchema, render: renderJson },
+    async execute(args) {
+      try {
+        const chans = await plugin.api('GET', '/users/@me/channels');
+        const list = Array.isArray(chans) ? chans : [];
+        return {
+          ok: true,
+          notice: NOTICE,
+          dms: list.map((c) => ({
+            id: c.id,
+            type: c.type,
+            recipients: Array.isArray(c.recipients) ? c.recipients.map((r) => r.global_name || r.username) : [],
+          })),
+        };
+      } catch (e) { return plugin.fail(e); }
+    },
+  }));
+
+  tools.register(defineTool({
     name: 'discord_edit_message',
     description: 'Edit a message the bot itself posted (Discord rejects edits of other authors’ messages).',
     parameters: {
