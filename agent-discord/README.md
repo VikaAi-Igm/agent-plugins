@@ -1,7 +1,7 @@
 # @local/agent-discord
 
 Discord access for a DSH agent, as an installable bundle: REST tools plus a live
-channel listener. Ten model tools:
+channel listener. Twelve model tools:
 
 | Tool | What it does |
 |---|---|

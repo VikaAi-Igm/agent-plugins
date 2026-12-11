@@ -673,12 +673,22 @@ export function apply(ctx, rawConfig) {
         const fd = new FormData();
         fd.append('file', new Blob([bytes]), filename);
         if (args.caption) fd.append('content', String(args.caption).slice(0, 2000));
-        const res = await fetch('https://discord.com/api/v10/channels/' + encodeURIComponent(channelId) + '/messages', {
+        const res = await fetch(plugin.config.apiBaseUrl + '/channels/' + encodeURIComponent(channelId) + '/messages', {
           method: 'POST',
           headers: { authorization: 'Bot ' + plugin.token },
           body: fd,
+          signal: AbortSignal.timeout(plugin.config.requestTimeoutMs),
         });
-        if (!res.ok) throw new Error('discord ' + res.status + ': ' + (await res.text()).slice(0, 200));
+        if (!res.ok) {
+          const text = (await res.text().catch(() => '')).slice(0, 400);
+          const retry = res.headers.get('retry-after');
+          const bucket = res.headers.get('x-ratelimit-remaining');
+          const err = new Error('discord ' + res.status + ' on POST /channels/' + channelId + '/messages: ' + (text || res.statusText));
+          err.status = res.status;
+          if (retry !== null) err.retryAfterSeconds = Number(retry);
+          if (bucket !== null) err.rateRemaining = bucket;
+          throw err;
+        }
         const sent = await res.json();
         return { ok: true, messageId: sent && sent.id, filename };
       } catch (e) { return plugin.fail(e); }
