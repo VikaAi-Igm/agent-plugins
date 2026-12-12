@@ -500,7 +500,10 @@ class AgentDiscord {
   async ensureVoiceSynth() {
     if (this.voiceSynth && this.voiceSynth.mod) return this.voiceSynth;
     const shimPath = join(this.config.voiceDir, 'astra-tts.mjs');
-    const mod = await import(pathToFileURL(shimPath).href);
+    // Cache-bust: the host's ESM registry keeps the old module across bundle
+    // reloads, so a plain URL would silently reuse stale shim code.
+    const shimUrl = pathToFileURL(shimPath).href + '?v=' + Date.now();
+    const mod = await import(shimUrl);
     this.voiceSynth = { mod, shim: null, proc: null, capabilityPort: null };
     return this.voiceSynth;
   }
