@@ -2,7 +2,7 @@
 // WAV -> 48 kHz mono PCM -> Opus pipeline against the real Astra sidecar, and
 // the VoiceConnection state machine driven by fake WebSocket/UDP/clock.
 // No live Discord channel is needed — the transport is emulated.
-// Run: node voice-selftest.mjs   (14 checks, exit 1 on any failure)
+// Run: node voice-selftest.mjs   (17 checks, exit 1 on any failure)
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, resolve as resolvePath } from 'node:path';
@@ -51,10 +51,11 @@ function makeFakeWsFactory() {
       this.onmessage = null; this.onclose = null; this.onerror = null;
       this._open = [];
     }
-    send(data) { this.sent.push(JSON.parse(data)); }
+    send(data) { this.sent.push(typeof data === 'string' ? JSON.parse(data) : data); }
     addEventListener(ev, fn) { if (ev === 'open') this._open.push(fn); }
     open() { for (const fn of this._open) fn(); }
     feed(obj) { if (this.onmessage) this.onmessage({ data: JSON.stringify(obj) }); }
+    feedBinary(buf) { if (this.onmessage) this.onmessage({ data: buf }); }
     close(code) { this.closed = true; this.readyState = 3; if (this.onclose) this.onclose({ code: code === undefined ? 1000 : code }); }
   }
   return { FakeWebSocket, instances };
@@ -525,6 +526,76 @@ await T('дочерний процесс voice-helper: hello, leave, warn на �
     lines.some((l) => l.event === 'warn' && /not JSON/.test(l.text)) &&
     code === 0
   ) || { lines, code };
+});
+
+// ---------------------------------------------------------------- DAVE (E2EE)
+await T('DAVE: Identify advertises max_dave_protocol_version + создаёт DAVESession', async () => {
+  const { conn, ws, udps } = makeVoiceConn();
+  await handshake(conn, ws, udps, { channelId: '1543695951041011887', guildId: '1543695949862277150' });
+  const voice = ws.instances[1];
+  const identify = voice.sent.find((m) => m && m.op === 0);
+  if (!identify) return 'no identify sent';
+  if (!(identify.d && identify.d.max_dave_protocol_version >= 1)) return 'missing max_dave_protocol_version: ' + JSON.stringify(identify.d);
+  const s = conn.daveSession;
+  if (!s) return 'daveSession not created';
+  if (typeof s.encryptOpus !== 'function' || typeof s.getSerializedKeyPackage !== 'function') return 'daveSession methods missing';
+  if (!(s.protocolVersion >= 1)) return 'protocolVersion ' + s.protocolVersion;
+  return true;
+});
+
+await T('DAVE: бинарный диспетчер op25/27/29/30 → методы davey + ответы op26/28/23', async () => {
+  const { conn, ws, udps } = makeVoiceConn();
+  await handshake(conn, ws, udps);
+  const voice = ws.instances[1];
+  const calls = { ext: 0, kp: 0, proposals: 0, commit: 0, welcome: 0 };
+  conn.daveSession = {
+    protocolVersion: 1,
+    canEncrypt: false,
+    setExternalSender: () => { calls.ext += 1; },
+    getSerializedKeyPackage: () => { calls.kp += 1; return Buffer.from('kp-bytes'); },
+    processProposals: () => { calls.proposals += 1; return { commit: Buffer.from('c'), welcome: Buffer.from('w') }; },
+    processCommit: () => { calls.commit += 1; return true; },
+    processWelcome: () => { calls.welcome += 1; },
+    prepareTransition: () => {},
+    executeTransition: () => {},
+  };
+  conn.daveVersion = 1;
+  const frame = (opcode, payload) => {
+    const b = Buffer.alloc(3 + payload.length);
+    b.writeUInt16BE(7, 0); b.writeUInt8(opcode, 2); payload.copy(b, 3);
+    return b;
+  };
+  const tid = Buffer.alloc(4); tid.writeUInt32BE(3, 0);
+  voice.feedBinary(frame(25, Buffer.from('ext')));
+  voice.feedBinary(frame(27, Buffer.concat([Buffer.from([0]), Buffer.from('props')])));
+  voice.feedBinary(frame(29, Buffer.concat([tid, Buffer.from('commit-msg')])));
+  voice.feedBinary(frame(30, Buffer.from('welcome-msg')));
+  const binary = voice.sent.filter((m) => Buffer.isBuffer(m));
+  const op26 = binary.find((b) => b.readUInt8(0) === 26);
+  const op28 = binary.find((b) => b.readUInt8(0) === 28);
+  const op23 = voice.sent.find((m) => m && m.op === 23);
+  return (
+    calls.ext === 1 && calls.kp === 1 && calls.proposals === 1 && calls.commit === 1 && calls.welcome === 1 &&
+    !!op26 && !!op28 && !!op23
+  ) || { calls, binary: binary.length, op23: !!op23 };
+});
+
+await T('DAVE: sendRtpFrame оборачивает Opus-кадр в encryptOpus при canEncrypt', async () => {
+  const { conn, ws, udps } = makeVoiceConn();
+  await handshake(conn, ws, udps);
+  let encryptCalls = 0;
+  conn.daveSession = {
+    canEncrypt: true,
+    encryptOpus: (f) => { encryptCalls += 1; return Buffer.concat([Buffer.from('E2EE'), f]); },
+  };
+  udps[0].sent.length = 0;
+  conn.sendRtpFrame(Buffer.from('opus-frame-bytes'));
+  if (encryptCalls !== 1) return 'encryptOpus calls ' + encryptCalls;
+  const pkt = udps[0].sent[0];
+  if (!pkt) return 'no udp packet sent';
+  const payload = decryptPacket(conn.mode, conn.secretKey, pkt.buf);
+  if (!payload.subarray(0, 4).equals(Buffer.from('E2EE'))) return 'payload not E2EE-wrapped';
+  return true;
 });
 
 // ---------------------------------------------------------------------- итог

@@ -23,9 +23,10 @@
     "icon.svg"
   ],
   "dependencies": {
-    "@deepseek-ai/dsh-tools": "^0.2.0-0",
     "@deepseek-ai/dsh-credentials": "^0.2.0-0",
     "@deepseek-ai/dsh-llm": "^0.2.0-0",
+    "@deepseek-ai/dsh-tools": "^0.2.0-0",
+    "@snazzah/davey": "^0.2.0",
     "opusscript": "^0.1.1",
     "tweetnacl": "^1.0.3"
   },
