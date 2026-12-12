@@ -72,6 +72,8 @@ const MODE_PREFERENCE = [
 const FRAME_MS = 20;
 const FRAME_SAMPLES = 48000 * FRAME_MS / 1000; // 960 samples per channel
 const TAIL_SILENT_FRAMES = 3;                  // 60 ms of silence so the tail does not clip
+const SILENCE_OPUS_FRAME = Buffer.from([0xf8, 0xff, 0xfe]); // minimal valid opus silence packet (dysnomia's SILENCE_FRAME)
+const IDLE_KEEPALIVE_MS = 5000;                // idle media keepalive cadence — well under the observed ~13 s drop
 
 // --- pure helpers (exported for the selftest) -------------------------------
 
@@ -381,6 +383,7 @@ export class VoiceConnection {
     this.speaking = false;
     this.discoveryTimeout = null;
     this.joinTimeout = null;
+    this.idleKeepAliveTimer = null;
     // DAVE (MLS E2EE) state — created on voice identify, torn down on reset:
     this.daveSession = null;       // DAVESession holding the MLS group state
     this.daveVersion = 0;          // negotiated dave_protocol_version (0 = legacy)
@@ -707,6 +710,11 @@ export class VoiceConnection {
           localPort: this.localPort,
         });
         this.drainSpeakQueue();
+        // Establish the media path right away (dysnomia sends a silence frame on
+        // SESSION_DESCRIPTION): one raw silence packet now, then a low-rate
+        // keepalive while idle so the server never sees a dead media stream.
+        this.sendRtpFrame(SILENCE_OPUS_FRAME, { silence: true });
+        this.startIdleKeepAlive();
         // DAVE is supported (Identify advertised max_dave_protocol_version): join the
         // MLS group now by sending our key package, rather than waiting for the
         // gateway to push an external-sender package first.
@@ -716,6 +724,7 @@ export class VoiceConnection {
         const tid = d && d.transition_id != null ? Number(d.transition_id) : 0;
         const ver = Number((d && d.protocol_version) || this.daveVersion) || this.daveVersion;
         this.daveTransitionId = tid;
+        this.warn('dave <- op21 prepare-transition tid=' + tid + ' ver=' + ver);
         if (this.daveSession) {
           try { this.daveSession.prepareTransition(tid, ver); }
           catch (e) { this.warn('dave prepareTransition op21 failed: ' + String((e && e.message) || e)); }
@@ -732,6 +741,7 @@ export class VoiceConnection {
       }
       case 22: { // DAVE execute-transition: { transition_id }
         const tid = Number((d && d.transition_id) || 0);
+        this.warn('dave <- op22 execute-transition tid=' + tid);
         // Transition ID 0 was already executed by davey inside prepareTransition.
         if (tid !== 0 && this.daveSession) {
           try { this.daveSession.executeTransition(tid); }
@@ -999,9 +1009,11 @@ export class VoiceConnection {
         return;
       }
       this.voiceHbAcked = false;
-      this.sendVoice(3, { d: this.now() });
+      this.sendVoice(3, { t: this.now() }); // { op: 3, d: { t: <epoch ms> } } — eris/dysnomia wire format
       this.voiceHbTimer = this.schedule(beatOnce, ms);
     };
+    // First beat after one interval (eris/dysnomia cadence): the gateway only
+    // starts watching for heartbeats once the interval elapses.
     this.voiceHbTimer = this.schedule(beatOnce, ms);
   }
 
@@ -1009,6 +1021,26 @@ export class VoiceConnection {
     if (this.voiceHbTimer && typeof this.voiceHbTimer.clear === 'function') { try { this.voiceHbTimer.clear(); } catch {} }
     else if (this.voiceHbTimer && typeof this.voiceHbTimer.cancel === 'function') { try { this.voiceHbTimer.cancel(); } catch {} }
     this.voiceHbTimer = null;
+  }
+
+  // While idle (not speaking), emit a raw silence RTP packet every few seconds so
+  // the server keeps treating our media stream as alive — a silent-forever client
+  // gets pruned (observed: gateway close 4020 ~13 s after a clean DAVE handshake).
+  startIdleKeepAlive() {
+    this.clearIdleKeepAlive();
+    const beat = () => {
+      if (this.state === 'ready' && !this.speaking) {
+        this.sendRtpFrame(SILENCE_OPUS_FRAME, { silence: true });
+      }
+      this.idleKeepAliveTimer = this.schedule(beat, IDLE_KEEPALIVE_MS);
+    };
+    this.idleKeepAliveTimer = this.schedule(beat, IDLE_KEEPALIVE_MS);
+  }
+
+  clearIdleKeepAlive() {
+    if (this.idleKeepAliveTimer && typeof this.idleKeepAliveTimer.clear === 'function') { try { this.idleKeepAliveTimer.clear(); } catch {} }
+    else if (this.idleKeepAliveTimer && typeof this.idleKeepAliveTimer.cancel === 'function') { try { this.idleKeepAliveTimer.cancel(); } catch {} }
+    this.idleKeepAliveTimer = null;
   }
 
   // --------------------------------------------------------------------- UDP
@@ -1122,7 +1154,7 @@ export class VoiceConnection {
       const at = startAt + i * FRAME_MS;
       const wait = Math.max(0, at - this.now());
       await new Promise((resolve) => { this.schedule(resolve, wait); });
-      this.sendRtpFrame(all[i]);
+      this.sendRtpFrame(all[i], { silence: i >= packets.length });
     }
     this.sendVoice(5, { speaking: 0, delay: 0, ssrc: this.ssrc });
     this.emit('speech_done', {
@@ -1134,16 +1166,19 @@ export class VoiceConnection {
     this.drainSpeakQueue();
   }
 
-  sendRtpFrame(opusFrame) {
+  sendRtpFrame(opusFrame, opts) {
     if (!this.udp || !this.secretKey) return;
-    // With DAVE active the RTP payload is the E2EE-encrypted frame; otherwise it
-    // is the raw Opus packet. Transport encryption still wraps the whole RTP.
+    // Per davey's USAGE.md: silence frames go out as raw opus (no E2EE); voice
+    // frames are DAVE-encrypted once the group can encrypt, and dropped before
+    // that so a keyless frame never leaks. Transport encryption wraps the whole
+    // RTP packet either way.
+    const silence = !!(opts && opts.silence);
     let payload = opusFrame;
-    if (this.daveSession) {
+    if (this.daveVersion > 0 && this.daveSession && !silence) {
       if (this.daveSession.canEncrypt) {
         try { payload = this.daveSession.encryptOpus(opusFrame); }
         catch (e) { this.warn('dave encryptOpus failed: ' + String((e && e.message) || e)); }
-      } else if (this.daveVersion > 0) {
+      } else {
         return; // MLS group not ready yet — drop rather than send an unencryptable frame
       }
     }
@@ -1179,6 +1214,7 @@ export class VoiceConnection {
   resetConnection() {
     this.clearMainHeartbeat();
     this.clearVoiceHeartbeat();
+    this.clearIdleKeepAlive();
     this.clearDiscoveryTimeout();
     this.clearJoinTimeout();
     if (this.keepAliveTimer && typeof this.keepAliveTimer.clear === 'function') { try { this.keepAliveTimer.clear(); } catch {} }

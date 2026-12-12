@@ -416,9 +416,9 @@ await T('VoiceConnection: speak проигрывает RTP-кадры и даё�
   if (!drained || !fin || fin.id !== 'spk1' || fin.frames !== 5 || fin.durationMs !== 100) return 'done: ' + JSON.stringify(fin) + ' drained=' + drained;
   const speakings = ws.instances[1].sent.filter((m) => m.op === 5).map((m) => m.d.speaking);
   if (speakings.length !== 2 || speakings[0] !== 1 || speakings[1] !== 0) return 'speaking flags: ' + JSON.stringify(speakings);
-  // RTP stream: 5 audio frames + 3 silent tail frames, encrypted with the session key.
+  // RTP stream: 1 join keepalive silence + 5 audio frames + 3 silent tail frames.
   const rtp = udps[0].sent.filter((s) => s.buf[0] === 0x80 && s.buf[1] === 120);
-  if (rtp.length !== 8) return 'rtp count ' + rtp.length;
+  if (rtp.length !== 9) return 'rtp count ' + rtp.length;
   const seq0 = rtp[0].buf.readUInt16BE(2);
   const ts0 = rtp[0].buf.readUInt32BE(4);
   const opus = loadOpusDefault();
@@ -594,6 +594,7 @@ await T('DAVE: sendRtpFrame оборачивает Opus-кадр в encryptOpus 
     canEncrypt: true,
     encryptOpus: (f) => { encryptCalls += 1; return Buffer.concat([Buffer.from('E2EE'), f]); },
   };
+  conn.daveVersion = 1; // DAVE active — same pattern as the dispatcher test above
   udps[0].sent.length = 0;
   conn.sendRtpFrame(Buffer.from('opus-frame-bytes'));
   if (encryptCalls !== 1) return 'encryptOpus calls ' + encryptCalls;
