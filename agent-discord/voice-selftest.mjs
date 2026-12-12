@@ -529,17 +529,23 @@ await T('дочерний процесс voice-helper: hello, leave, warn на �
 });
 
 // ---------------------------------------------------------------- DAVE (E2EE)
-await T('DAVE: Identify advertises max_dave_protocol_version + создаёт DAVESession', async () => {
+await T('DAVE: Identify (max_dave+channel_id) + DAVESession + проактивный key-package op26', async () => {
   const { conn, ws, udps } = makeVoiceConn();
   await handshake(conn, ws, udps, { channelId: '1543695951041011887', guildId: '1543695949862277150' });
   const voice = ws.instances[1];
   const identify = voice.sent.find((m) => m && m.op === 0);
   if (!identify) return 'no identify sent';
   if (!(identify.d && identify.d.max_dave_protocol_version >= 1)) return 'missing max_dave_protocol_version: ' + JSON.stringify(identify.d);
+  if (identify.d.channel_id !== '1543695951041011887') return 'missing channel_id in identify: ' + JSON.stringify(identify.d);
   const s = conn.daveSession;
   if (!s) return 'daveSession not created';
   if (typeof s.encryptOpus !== 'function' || typeof s.getSerializedKeyPackage !== 'function') return 'daveSession methods missing';
   if (!(s.protocolVersion >= 1)) return 'protocolVersion ' + s.protocolVersion;
+  // The client must initiate the MLS join itself: the key package (op 26) goes out
+  // right after the session description, without waiting for an op25 from the gateway.
+  const keyPkg = voice.sent.find((m) => Buffer.isBuffer(m) && m.length > 1 && m.readUInt8(0) === 26);
+  if (!keyPkg) return 'no proactive key-package (op26) after session description';
+  if (!conn.daveInitiated) return 'daveInitiated flag not set';
   return true;
 });
 

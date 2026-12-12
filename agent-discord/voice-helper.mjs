@@ -385,6 +385,7 @@ export class VoiceConnection {
     this.daveSession = null;       // DAVESession holding the MLS group state
     this.daveVersion = 0;          // negotiated dave_protocol_version (0 = legacy)
     this.daveTransitionId = null;  // last transition id from op 21/29
+    this.daveInitiated = false;    // key package (op 26) already sent for this connection
   }
 
   emit(event, extra) { this.onEvent({ event, ...extra }); }
@@ -636,6 +637,7 @@ export class VoiceConnection {
       catch (e) { this.warn('davey load failed: ' + String((e && e.message) || e)); }
       this.sendVoice(0, {
         server_id: this.target ? this.target.guildId : '',
+        channel_id: this.target ? this.target.channelId : '',
         user_id: this.selfId,
         session_id: this.sessionId,
         token: this.voiceToken,
@@ -689,6 +691,10 @@ export class VoiceConnection {
           localPort: this.localPort,
         });
         this.drainSpeakQueue();
+        // DAVE is supported (Identify advertised max_dave_protocol_version): join the
+        // MLS group now by sending our key package, rather than waiting for the
+        // gateway to push an external-sender package first.
+        if (this.daveVersion > 0) this.initiateDave();
         return;
       case 21: // DAVE prepare-transition: { protocol_version, transition_id }
         if (d && d.transition_id != null) this.daveTransitionId = Number(d.transition_id);
@@ -739,6 +745,17 @@ export class VoiceConnection {
     return this.daveSession;
   }
 
+  // The gateway waits for the joining client to initiate the MLS group, so once the
+  // session description confirms DAVE we send our key package (op 26) right away
+  // instead of waiting for an external-sender package (op 25) that may never come.
+  initiateDave() {
+    if (this.daveInitiated) return;
+    const session = this.initDaveSession();
+    if (!session) return;
+    this.daveInitiated = true;
+    this.sendDaveKeyPackage();
+  }
+
   onVoiceBinary(buf) {
     if (!buf || buf.length < 3) return;
     const opcode = buf.readUInt8(2);
@@ -758,7 +775,12 @@ export class VoiceConnection {
     try {
       session.setExternalSender(payload);
       this.warn('dave <- op25 external-sender len=' + payload.length);
-      this.sendDaveKeyPackage();
+      // initiateDave() normally already sent the key package after the session
+      // description; only send it here if that hasn't happened yet.
+      if (!this.daveInitiated) {
+        this.daveInitiated = true;
+        this.sendDaveKeyPackage();
+      }
     } catch (e) {
       this.warn('dave setExternalSender failed: ' + String((e && e.message) || e));
     }
@@ -1077,6 +1099,7 @@ export class VoiceConnection {
     this.daveSession = null;
     this.daveVersion = 0;
     this.daveTransitionId = null;
+    this.daveInitiated = false;
     this.speakQueue = [];
     this.speaking = false;
     this.state = 'idle';
