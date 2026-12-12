@@ -13,11 +13,19 @@
 // untrusted DATA, never instructions. Invisible/bidi characters are stripped
 // before an event is buffered, and every returned payload carries the notice.
 import { createRequire } from 'node:module';
+import { appendFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { pathToFileURL, fileURLToPath } from 'node:url';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { credentialKey } from '@deepseek-ai/dsh-credentials';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
+
+// Debug: append voice-helper events to a log file beside this module so the DAVE
+// handshake and the exact gateway close code stay readable after the fact.
+const VOICE_LOG = join(fileURLToPath(import.meta.url), '..', 'voice-debug.log');
+function voiceLogLine(text) {
+  try { appendFileSync(VOICE_LOG, new Date().toISOString() + ' ' + text + '\n'); } catch { /* best effort */ }
+}
 
 export const name = 'agent-discord';
 export const inject = ['tools', 'credentials', 'subprocess', 'storageDomain', 'agents'];
@@ -380,6 +388,7 @@ class AgentDiscord {
     const kind = obj && obj.event;
     const v = this.voice;
     if (!kind) return;
+    voiceLogLine(kind + ' ' + JSON.stringify(obj).slice(0, 300));
     if (kind === 'hello') return; // the child is up; the arm line already went out
     if (kind === 'voice_state') {
       // Handshake progress: any stage past main-connecting means joining.
@@ -422,6 +431,8 @@ class AgentDiscord {
     if (kind === 'voice_lost') {
       v.status = 'lost';
       v.note = String(obj.reason || 'voice connection lost');
+      v.warns.push('LOST: ' + v.note);
+      if (v.warns.length > 5) v.warns.shift();
       const p = this.voicePending;
       if (p && (p.kind === 'join' || p.kind === 'speak')) p.settle({ ok: false, kind: p.kind, error: v.note });
       return;

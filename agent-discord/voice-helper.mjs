@@ -386,6 +386,7 @@ export class VoiceConnection {
     this.daveVersion = 0;          // negotiated dave_protocol_version (0 = legacy)
     this.daveTransitionId = null;  // last transition id from op 21/29
     this.daveInitiated = false;    // key package (op 26) already sent for this connection
+    this.daveRoster = new Set();   // user ids seen via CLIENTS_CONNECT (op 11), minus CLIENT_DISCONNECT (op 13)
   }
 
   emit(event, extra) { this.onEvent({ event, ...extra }); }
@@ -672,7 +673,22 @@ export class VoiceConnection {
         return;
       case 4: // SessionDescription: { mode?, secret_key, dave_protocol_version?, ... } — encryption up
         this.mode = String((d && d.mode) || '') || pickMode(this.modesOffered);
-        if (d && d.dave_protocol_version != null) this.daveVersion = Number(d.dave_protocol_version) || 0;
+        if (d && d.dave_protocol_version != null) {
+          const nv = Number(d.dave_protocol_version) || 0;
+          if (nv !== this.daveVersion) {
+            // The session was created at Identify with the maximum advertised
+            // version; align it with what the gateway actually negotiated
+            // (0 = transport-only, no MLS group).
+            this.daveVersion = nv;
+            if (nv > 0) this.reinitDave();
+            else if (this.daveSession) {
+              try {
+                this.daveSession.reset();
+                if (typeof this.daveSession.setPassthroughMode === 'function') this.daveSession.setPassthroughMode(true);
+              } catch { /* best effort */ }
+            }
+          }
+        }
         try { this.secretKey = toSecretKey(d && d.secret_key); }
         catch (e) { this.warn(String((e && e.message) || e)); return; }
         if (!this.secretKey || this.secretKey.length < 32) {
@@ -704,24 +720,48 @@ export class VoiceConnection {
           try { this.daveSession.prepareTransition(tid, ver); }
           catch (e) { this.warn('dave prepareTransition op21 failed: ' + String((e && e.message) || e)); }
         }
+        // A downgrade (protocol_version 0) means transport-only frames are
+        // accepted until the transition is executed.
+        if (tid !== 0 && ver === 0 && this.daveSession && typeof this.daveSession.setPassthroughMode === 'function') {
+          try { this.daveSession.setPassthroughMode(true); } catch { /* best effort */ }
+        }
         // Transition ID 0 is a (re)initialization that davey executes inside
         // prepareTransition; any other id needs an explicit "ready" from us.
         if (tid !== 0) this.sendDaveReady(tid);
         return;
       }
-      case 22: // DAVE execute-transition: { transition_id }
-        if (this.daveSession) {
-          try { this.daveSession.executeTransition(Number((d && d.transition_id) || 0)); }
+      case 22: { // DAVE execute-transition: { transition_id }
+        const tid = Number((d && d.transition_id) || 0);
+        // Transition ID 0 was already executed by davey inside prepareTransition.
+        if (tid !== 0 && this.daveSession) {
+          try { this.daveSession.executeTransition(tid); }
           catch (e) { this.warn('dave executeTransition op22 failed: ' + String((e && e.message) || e)); }
         }
         return;
-      case 24: // DAVE prepare-epoch: { protocol_version, epoch } — a new MLS group is coming
-        this.warn('dave <- op24 prepare-epoch epoch=' + ((d && d.epoch) != null ? d.epoch : '?') + ' ver=' + ((d && d.protocol_version) != null ? d.protocol_version : '?'));
-        this.initDaveSession();
+      }
+      case 24: { // DAVE prepare-epoch: { protocol_version, epoch } — epoch 1 creates a new MLS group
+        if (d && d.protocol_version != null) this.daveVersion = Number(d.protocol_version) || 0;
+        const epoch = d && d.epoch != null ? Number(d.epoch) : 0;
+        this.warn('dave <- op24 prepare-epoch epoch=' + epoch + ' ver=' + this.daveVersion);
+        if (this.daveVersion > 0) this.reinitDave();
+        else if (this.daveSession) {
+          try {
+            this.daveSession.reset();
+            if (typeof this.daveSession.setPassthroughMode === 'function') this.daveSession.setPassthroughMode(true);
+          } catch { /* best effort */ }
+        }
+        return;
+      }
+      case 11: // CLIENTS_CONNECT: users joining — feed the DAVE recognized set
+        this.daveTrackRoster(d, true);
+        this.warn('dave <- op11 clients-connect ' + JSON.stringify(d).slice(0, 140) + ' -> roster=[' + [...this.daveRoster].join(',') + ']');
+        return;
+      case 13: // CLIENT_DISCONNECT: users leaving the channel
+        this.daveTrackRoster(d, false);
+        this.warn('dave <- op13 client-disconnect ' + JSON.stringify(d).slice(0, 140) + ' -> roster=[' + [...this.daveRoster].join(',') + ']');
         return;
       default:
-        // Speaking(5), ClientsConnect(12), ClientDisconnect(13):
-        // nothing the sender side needs to act on.
+        // Speaking(5) and other opcodes the sender side needs no action on.
         return;
     }
   }
@@ -737,14 +777,35 @@ export class VoiceConnection {
     if (!this.selfId || !this.target) return null;
     try {
       const davey = loadDavey();
-      this.daveSession = new davey.DAVESession(davey.DAVE_PROTOCOL_VERSION, this.selfId, this.target.channelId);
-      this.daveVersion = davey.DAVE_PROTOCOL_VERSION;
+      // Negotiated version when we already saw one (SESSION_DESCRIPTION / op 24),
+      // otherwise the maximum we advertised at Identify.
+      const ver = this.daveVersion || davey.DAVE_PROTOCOL_VERSION;
+      this.daveSession = new davey.DAVESession(ver, this.selfId, this.target.channelId);
+      this.daveVersion = ver;
       this.emit('voice_state', { stage: 'dave-session' });
     } catch (e) {
       this.warn('dave session init failed: ' + String((e && e.message) || e));
       this.daveSession = null;
     }
     return this.daveSession;
+  }
+
+  // Wipe the MLS group state (reinit keeps the class and its decryptors) and
+  // re-submit a fresh key package so the gateway re-adds us — used on epoch
+  // changes, negotiated-version changes, and after a failed commit/welcome.
+  reinitDave() {
+    if (!this.selfId || !this.target) return;
+    try {
+      const davey = loadDavey();
+      const ver = this.daveVersion || davey.DAVE_PROTOCOL_VERSION;
+      if (this.daveSession) this.daveSession.reinit(ver, this.selfId, this.target.channelId);
+      else this.daveSession = new davey.DAVESession(ver, this.selfId, this.target.channelId);
+      this.daveInitiated = true;
+      this.emit('voice_state', { stage: 'dave-session' });
+      this.sendDaveKeyPackage();
+    } catch (e) {
+      this.warn('dave session reinit failed: ' + String((e && e.message) || e));
+    }
   }
 
   // The gateway waits for the joining client to initiate the MLS group, so once the
@@ -817,7 +878,7 @@ export class VoiceConnection {
       }
     } catch (e) {
       this.warn('dave processProposals failed: ' + String((e && e.message) || e));
-      this.sendDaveInvalidCommitWelcome();
+      this.sendDaveInvalidCommitWelcome(0);
     }
   }
 
@@ -849,14 +910,14 @@ export class VoiceConnection {
     try {
       const shouldPrepare = session.processCommit(commit);
       if (shouldPrepare) {
-        session.prepareTransition(transitionId, this.daveVersion);
+        session.prepareTransition(transitionId, session.protocolVersion);
         // Transition ID 0 is executed by davey inside prepareTransition; any other
         // id needs an explicit "ready" before the gateway executes it.
         if (transitionId !== 0) this.sendDaveReady(transitionId);
       }
     } catch (e) {
       this.warn('dave processCommit failed: ' + String((e && e.message) || e));
-      this.sendDaveInvalidCommitWelcome();
+      this.sendDaveInvalidCommitWelcome(transitionId);
     }
   }
 
@@ -869,11 +930,11 @@ export class VoiceConnection {
     this.warn('dave <- op30 welcome transition=' + transitionId + ' len=' + welcome.length);
     try {
       session.processWelcome(welcome, this.daveRecognizedUsers());
-      session.prepareTransition(transitionId, this.daveVersion);
+      session.prepareTransition(transitionId, session.protocolVersion);
       if (transitionId !== 0) this.sendDaveReady(transitionId);
     } catch (e) {
       this.warn('dave processWelcome failed: ' + String((e && e.message) || e));
-      this.sendDaveInvalidCommitWelcome();
+      this.sendDaveInvalidCommitWelcome(transitionId);
     }
   }
 
@@ -881,17 +942,43 @@ export class VoiceConnection {
     this.sendVoice(23, { transition_id: transitionId });
   }
 
-  sendDaveInvalidCommitWelcome() {
-    // op 31: flag an invalid commit/welcome. The client resets its MLS state and
-    // sends a fresh key package so the gateway can re-add it.
-    this.sendVoice(31, {});
-    try { if (this.daveSession) this.sendDaveKeyPackage(); } catch { /* best effort */ }
+  sendDaveInvalidCommitWelcome(transitionId) {
+    // op 31: flag an invalid commit/welcome; the gateway rolls the group back and
+    // we reinit the session and re-submit a fresh key package so it re-adds us.
+    this.sendVoice(31, { transition_id: transitionId != null ? transitionId : 0 });
+    this.reinitDave();
   }
 
+  // USAGE.md: recognizedUserIds is the set of user ids seen via CLIENTS_CONNECT
+  // plus our own — processProposals/processWelcome check proposed members against it.
   daveRecognizedUsers() {
-    // Recognized members come from the voice gateway's roster. Until membership
-    // events populate it, pass an empty list (davey treats it as optional).
+    const set = new Set(this.daveRoster);
+    if (this.selfId) set.add(String(this.selfId));
+    return [...set];
+  }
+
+  // CLIENTS_CONNECT (op 11) / CLIENT_DISCONNECT (op 13) carry the joining/leaving
+  // user ids; the gateway has used a couple of field shapes, so accept the common ones.
+  daveUserIdsFrom(d) {
+    if (!d) return [];
+    if (Array.isArray(d)) return d.map(String);
+    for (const key of ['user_ids_snowflake', 'user_ids', 'users']) {
+      const arr = d[key];
+      if (Array.isArray(arr)) {
+        return arr
+          .map((u) => (u && typeof u === 'object' ? String(u.id || u.user_id || '') : String(u)))
+          .filter((s) => /^\d+$/.test(s));
+      }
+    }
+    if (d.user_id != null && /^\d+$/.test(String(d.user_id))) return [String(d.user_id)];
     return [];
+  }
+
+  daveTrackRoster(d, adding) {
+    for (const id of this.daveUserIdsFrom(d)) {
+      if (adding) this.daveRoster.add(id);
+      else this.daveRoster.delete(id);
+    }
   }
 
   sendVoice(op, d) {
@@ -1022,6 +1109,12 @@ export class VoiceConnection {
       } catch { return Buffer.alloc(0); }
     })();
     const all = packets.concat(Array.from({ length: TAIL_SILENT_FRAMES }, () => silentFrame));
+    // With DAVE active, wait briefly for the MLS group to finish negotiating so
+    // the first frames are not dropped for lacking an encryption key.
+    const daveWaitStart = this.now();
+    while (this.daveVersion > 0 && this.daveSession && !this.daveSession.canEncrypt && this.now() - daveWaitStart < 3000) {
+      await new Promise((resolve) => { this.schedule(resolve, 25); });
+    }
     this.emit('speech_started', { id: item.id });
     this.sendVoice(5, { speaking: 1, delay: 0, ssrc: this.ssrc });
     const startAt = this.now() + 120; // small lead so the first frame is never late
@@ -1046,9 +1139,13 @@ export class VoiceConnection {
     // With DAVE active the RTP payload is the E2EE-encrypted frame; otherwise it
     // is the raw Opus packet. Transport encryption still wraps the whole RTP.
     let payload = opusFrame;
-    if (this.daveSession && this.daveSession.canEncrypt) {
-      try { payload = this.daveSession.encryptOpus(opusFrame); }
-      catch (e) { this.warn('dave encryptOpus failed: ' + String((e && e.message) || e)); }
+    if (this.daveSession) {
+      if (this.daveSession.canEncrypt) {
+        try { payload = this.daveSession.encryptOpus(opusFrame); }
+        catch (e) { this.warn('dave encryptOpus failed: ' + String((e && e.message) || e)); }
+      } else if (this.daveVersion > 0) {
+        return; // MLS group not ready yet — drop rather than send an unencryptable frame
+      }
     }
     const header = buildRtpHeader({
       sequence: this.rtpSequence,
@@ -1104,6 +1201,7 @@ export class VoiceConnection {
     this.daveVersion = 0;
     this.daveTransitionId = null;
     this.daveInitiated = false;
+    this.daveRoster.clear();
     this.speakQueue = [];
     this.speaking = false;
     this.state = 'idle';
