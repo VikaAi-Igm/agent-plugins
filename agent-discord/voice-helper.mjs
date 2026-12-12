@@ -291,8 +291,33 @@ export function parseWav(buf) {
   return { sampleRate: fmt.sampleRate, channels: fmt.channels, bits: fmt.bits, pcm: samples };
 }
 
-// Mix down to mono and resample to 48 kHz (linear interpolation). Already-48k
-// mono input passes through untouched. Returns a fresh Int16Array.
+// Mix down to mono and resample to 48 kHz. Already-48k mono input passes
+// through untouched. Returns a fresh Int16Array.
+//
+// Resampling uses a windowed-sinc (Blackman) fractional-interpolation kernel:
+// plain linear interpolation leaves strong imaging artifacts in the 8-14 kHz
+// range, which reads as a hoarse "bad radio" quality on the far end.
+const RESAMPLE_TAPS = 24;
+const RESAMPLE_WINDOW = 12;
+const resampleKernelCache = new Map();
+
+function resampleWeights(ratio, frac) {
+  const f = 0.5 / Math.max(1, ratio); // sinc cutoff, in source-sample cycles
+  const key = ratio + '|' + Math.round(frac * 1e6);
+  let w = resampleKernelCache.get(key);
+  if (w) return w;
+  w = new Float64Array(RESAMPLE_TAPS);
+  const lead = RESAMPLE_TAPS / 2 - 1; // first tap sits at lo - lead
+  for (let j = 0; j < RESAMPLE_TAPS; j++) {
+    const d = frac + lead - j; // tap distance from the interpolation point
+    const fd = f * d;
+    const s = fd === 0 ? 1 : Math.sin(Math.PI * fd) / (Math.PI * fd);
+    w[j] = s * (0.42 + 0.5 * Math.cos(Math.PI * d / RESAMPLE_WINDOW) + 0.08 * Math.cos(2 * Math.PI * d / RESAMPLE_WINDOW));
+  }
+  resampleKernelCache.set(key, w);
+  return w;
+}
+
 export function toMono48k({ sampleRate, channels, pcm }) {
   let mono = pcm;
   if (channels > 1) {
@@ -307,12 +332,22 @@ export function toMono48k({ sampleRate, channels, pcm }) {
   const ratio = sampleRate / 48000;
   const outLen = Math.max(1, Math.floor(mono.length / ratio));
   const resampled = new Int16Array(outLen);
+  const lead = RESAMPLE_TAPS / 2 - 1;
   for (let i = 0; i < outLen; i++) {
     const src = i * ratio;
     const lo = Math.floor(src);
-    const hi = Math.min(mono.length - 1, lo + 1);
-    const frac = src - lo;
-    resampled[i] = Math.round(mono[lo] * (1 - frac) + mono[hi] * frac);
+    const w = resampleWeights(ratio, src - lo);
+    let acc = 0;
+    for (let j = 0; j < RESAMPLE_TAPS; j++) {
+      let idx = lo - lead + j;
+      if (idx < 0) idx = 0;
+      else if (idx >= mono.length) idx = mono.length - 1;
+      acc += w[j] * mono[idx];
+    }
+    let v = Math.round(acc);
+    if (v > 32767) v = 32767;
+    else if (v < -32768) v = -32768;
+    resampled[i] = v;
   }
   return resampled;
 }
@@ -336,7 +371,14 @@ export function splitFrames(pcm48k) {
 // helper that only joins a channel never pays for it (and tests can inject).
 export function loadOpusDefault() {
   const OpusScript = require('opusscript');
-  return new OpusScript(48000, 1, OpusScript.Application.VOIP);
+  const enc = new OpusScript(48000, 1, OpusScript.Application.VOIP);
+  // High-quality voice settings: the libopus defaults are tuned for the
+  // smallest bitrate, which comes across as "bad radio" hiss on Discord.
+  // 96 kbps mono at max complexity is well inside Discord's speech budget.
+  try { enc.setBitrate(96000); } catch { /* CTL unavailable on this build */ }
+  try { enc.setComplexity(10); } catch { /* optional */ }
+  try { enc.setVBR(true); } catch { /* optional */ }
+  return enc;
 }
 
 export class VoiceConnection {
