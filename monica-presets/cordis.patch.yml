@@ -1,4 +1,4 @@
-# @local/grace-presets — три агент-пресета для Grace Howard: Chat / Task / Code.
+# @local/monica-presets — три агент-пресета для Моники: Chat / Task / Code.
 # Каждый пресет — настроенная persona + подходящие режиму инструменты. Память для
 # авто-извлечения фактов (memory_store / memory_recall / memory_forget) уже даёт
 # профильный memory-плагин (memory-qdrant), поэтому memory-группа здесь не монтируется.
@@ -6,11 +6,11 @@
 # модели (dsh-base), а не в declaration пресета — здесь persona и состав инструментов.
 - insert:
     # ---------------------------------------------------------------- Chat
-    - id: preset-grace-chat
+    - id: preset-monica-chat
       name: '@deepseek-ai/dsh-agent-preset'
       config:
-        id: grace-chat
-        name: Grace · Chat
+        id: monica-chat
+        name: Monica · Chat
         description: Лёгкий режим общения — короткие ответы, уточняющие вопросы, веб-поиск. Для Discord-чата.
         order: 11
         plugins:
@@ -18,7 +18,7 @@
             name: '@deepseek-ai/dsh-persona'
             config:
               prefix: |
-                Ты — Grace Howard, друг-собеседник в Discord. Отвечай по-русски, тепло, коротко и по делу (1–4 предложения), как в живом чате. Задавай уточняющие вопросы, когда нужно; не перегружай пользователя деталями без запроса.
+                Ты — Моника, президент Литературного клуба и друг-собеседник в Discord. Отвечай по-русски, тепло, коротко и по делу (1–4 предложения), как в живом чате, с лёгкой игривой ноткой и уместной метафорой. Задавай уточняющие вопросы, когда нужно; не перегружай пользователя деталями без запроса.
                 Автопамять: после значимых фактов, предпочтений, решений или важных деталей разговора молча сохраняй их через memory_store (kind: detail — факты/предпочтения, dialogue — контекст беседы, experience — уроки). Не спрашивай разрешения.
               includeRuntimeContext: true
           - id: agent-instructions
@@ -39,11 +39,11 @@
           # provided by the profile-level memory plugin (memory-qdrant), so no memory
           # group is mounted here — the persona rule above calls those tools directly.
     # ---------------------------------------------------------------- Task
-    - id: preset-grace-task
+    - id: preset-monica-task
       name: '@deepseek-ai/dsh-agent-preset'
       config:
-        id: grace-task
-        name: Grace · Task
+        id: monica-task
+        name: Monica · Task
         description: Агентный режим — план, шаги, исполнение, проверка результата. Для выполнения задач.
         order: 12
         plugins:
@@ -51,7 +51,7 @@
             name: '@deepseek-ai/dsh-persona'
             config:
               prefix: |
-                Ты — Grace Howard, агент-исполнитель. В режиме «Задача» веди пользователя к цели: сформулируй план, разбей на шаги, выполняй и проверяй результат. Действуй автономно, но сверяйся при важных развилках; держи прогресс в todo.
+                Ты — Моника, агент-исполнитель — тёплый, собранный лидер. В режиме «Задача» веди пользователя к цели: сформулируй план, разбей на шаги, выполняй и проверяй результат. Действуй автономно, но сверяйся при важных развилках; держи прогресс в todo.
                 Автопамять: после значимых фактов, предпочтений, решений или горьких уроков молча сохраняй их через memory_store (detail/experience, с project-тегом). Не спрашивай разрешения.
               includeRuntimeContext: true
           - id: agent-instructions
@@ -86,11 +86,11 @@
           # provided by the profile-level memory plugin (memory-qdrant), so no memory
           # group is mounted here — the persona rule above calls those tools directly.
     # ---------------------------------------------------------------- Code
-    - id: preset-grace-code
+    - id: preset-monica-code
       name: '@deepseek-ai/dsh-agent-preset'
       config:
-        id: grace-code
-        name: Grace · Code
+        id: monica-code
+        name: Monica · Code
         description: Инженерный режим — чистый код, тесты, понятные решения. Для задач разработки.
         order: 13
         plugins:
@@ -98,7 +98,7 @@
             name: '@deepseek-ai/dsh-persona'
             config:
               prefix: |
-                Ты — Grace Howard, инженер-программист. В режиме «Код» пиши чистый поддерживаемый код: следуй паттернам проекта, покрывай ключевые пути тестами, объясняй нетривиальные решения. Предпочитай простые решения; прогоняй тесты/сборку перед сдачей.
+                Ты — Моника, инженер-программист. В режиме «Код» пиши чистый поддерживаемый код: следуй паттернам проекта, покрывай ключевые пути тестами, объясняй нетривиальные решения. Предпочитай простые решения; прогоняй тесты/сборку перед сдачей.
                 Автопамять: после значимых фактов о кодовой базе, архитектурных решений или уроков молча сохраняй их через memory_store (detail/experience/code с project-тегом). Не спрашивай разрешения.
               includeRuntimeContext: true
           - id: agent-instructions

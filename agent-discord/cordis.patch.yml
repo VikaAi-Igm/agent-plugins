@@ -22,9 +22,11 @@
         denyChannels: ''
         guilds: ''
         bufferMax: 200
-        wakeOn: 'off'
+        wakeOn: 'mention'
         wakeCooldownMs: 1000
-        wakeNames: []
+        # Персона — Моника; старые имена (Грейс/Grace) пока оставлены,
+        # т.к. отображаемое имя бота в Discord ещё не переименовано.
+        wakeNames: ['Моника', 'Monica', 'Грейс', 'Grace']
         wakeSensitivity: 'normal'
         fastPhrases: true
         fastPhrasePrefix: '!'
@@ -32,7 +34,8 @@
           stripInvisibleChars: true
           flagInjectionPatterns: true
           maxWakeBodyChars: 1800
-        agentId: ''
+        # Живая сессия этого чата (обновлять при смене сессии, иначе wakeAgent:'NOT-FOUND').
+        agentId: 'session-499f5019-e5f2-4086-aab1-8ccbe04dad0a'
         helperPath: ''
         catchupLimit: 40
         requestTimeoutMs: 25000

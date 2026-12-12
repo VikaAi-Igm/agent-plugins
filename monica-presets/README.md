@@ -1,6 +1,6 @@
-# @local/grace-presets
+# @local/monica-presets
 
-Три агент-пресета для Grace Howard — заимствованы из Astra (MINICE) и адаптированы под DSH.
+Три агент-пресета для Моники — заимствованы из Astra (MINICE) и адаптированы под DSH.
 Каждый пресет сочетает настроенную **persona** и подходящий режиму **набор инструментов**.
 Память для авто-извлечения фактов уже даёт профильный memory-плагин (`memory-qdrant`:
 `memory_store` / `memory_recall` / `memory_forget`), поэтому отдельная memory-группа в
@@ -10,9 +10,9 @@
 
 | id | Режим | Для чего | Ключевые инструменты |
 |----|-------|----------|----------------------|
-| `grace-chat` | Grace · Chat | Лёгкое общение (Discord): короткие ответы, вопросы, веб | web, ask-user, todo, present |
-| `grace-task` | Grace · Task | Агентная работа к цели: план → шаги → исполнение → проверка | fs, fs-search, shell, jobs, schedule, goal, web, todo |
-| `grace-code` | Grace · Code | Разработка: чистый код, тесты, понятные решения | fs, fs-search, shell, jobs, todo, present |
+| `monica-chat` | Monica · Chat | Лёгкое общение (Discord): короткие ответы, вопросы, веб | web, ask-user, todo, present |
+| `monica-task` | Monica · Task | Агентная работа к цели: план → шаги → исполнение → проверка | fs, fs-search, shell, jobs, schedule, goal, web, todo |
+| `monica-code` | Monica · Code | Разработка: чистый код, тесты, понятные решения | fs, fs-search, shell, jobs, todo, present |
 
 Инструменты памяти (`memory_store` / `memory_recall` / `memory_forget`) в пресеты не
 монтируются — их уже даёт профильный `memory-qdrant` (см. раздел «Память»).
@@ -36,11 +36,11 @@
 Пресеты используют память из профиля (`memory-qdrant` уже установлен и активен), поэтому
 достаточно установить сам bundle:
 
-1. `@local/grace-presets` (эти пресеты) — `agent-plugins/grace-presets`.
+1. `@local/monica-presets` (эти пресеты) — `agent-plugins/monica-presets`.
 
 Через `plugin_manager` → `install_bundle` с абсолютным путём к каталогу bundle, либо в UI
-(Plugins). После установки в списке пресетов появятся `Grace · Chat / Task / Code`
-(строки loader `preset-grace-chat|task|code`).
+(Plugins). После установки в списке пресетов появятся `Monica · Chat / Task / Code`
+(строки loader `preset-monica-chat|task|code`).
 
 Опционально: `@local/agent-memory` (`agent-plugins/agent-memory`) — расширенный memory-стек
 (инструменты `memory_store` / `memory_recall` / `memory_forget` / `memory_list` / `memory_stats`
