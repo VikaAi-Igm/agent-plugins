@@ -16,7 +16,7 @@ import { dirname, resolve as resolvePath } from 'node:path';
 const require = createRequire(import.meta.url);
 const HERE = dirname(fileURLToPath(import.meta.url));
 
-const { parseWav, toMono48k, splitFrames, loadOpusDefault } = await import('./voice-helper.mjs');
+const { parseWav, toMono48k, splitFrames, loadOpusDefault, normalizePcm } = await import('./voice-helper.mjs');
 const shimMod = await import(pathToFileURL(resolvePath(HERE, '..', '..', 'astra-ref', 'voice', 'astra-tts.mjs')).href);
 
 const TEXT = 'Проверка кодировки: шипящие, свист и звонкие согласные — полный частотный диапазон должен быть чистым.';
@@ -160,8 +160,8 @@ try {
   report.parsed = { sampleRate: parsed.sampleRate, channels: parsed.channels, bits: parsed.bits, pcmLength: parsed.pcm.length };
   report.sourceStats = pcmStats(parsed.pcm, parsed.sampleRate);
 
-  // 3. Resample + spectral
-  const pcm48 = toMono48k(parsed);
+  // 3. Resample + normalize + spectral
+  const pcm48 = normalizePcm(toMono48k(parsed));
   report.resampledStats = pcmStats(pcm48, 48000);
   report.bands = bandEnergies(pcm48, 48000, [250, 500, 1000, 2000, 4000, 8000, 12000, 16000, 20000]);
 

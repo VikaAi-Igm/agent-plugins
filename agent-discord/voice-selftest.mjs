@@ -2,7 +2,7 @@
 // WAV -> 48 kHz mono PCM -> Opus pipeline against the real Astra sidecar, and
 // the VoiceConnection state machine driven by fake WebSocket/UDP/clock.
 // No live Discord channel is needed — the transport is emulated.
-// Run: node voice-selftest.mjs   (17 checks, exit 1 on any failure)
+// Run: node voice-selftest.mjs   (18 checks, exit 1 on any failure)
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, resolve as resolvePath } from 'node:path';
@@ -18,7 +18,7 @@ const KEY = Buffer.from('0123456789abcdef0123456789abcdef0123456789abcdef0123456
 const {
   VoiceConnection, toSecretKey, pickMode, hchacha20,
   makeDiscoveryPacket, parseDiscoveryResponse, makeKeepalivePacket,
-  buildRtpHeader, encryptAudioPacket, parseWav, toMono48k, splitFrames, loadOpusDefault,
+  buildRtpHeader, encryptAudioPacket, parseWav, toMono48k, splitFrames, normalizePcm, loadOpusDefault,
 } = await import('./voice-helper.mjs');
 
 const results = [];
@@ -321,6 +321,26 @@ await T('parseWav/toMono48k/splitFrames: 44.1k стерео → 48k моно →
   return true;
 });
 
+await T('normalizePcm: убирает DC-смещение, нормализует пик, тишина как есть', () => {
+  // 1) Сигнал с DC-смещением: база 8000, амплитуда 2000 → пик 2000 после снятия DC.
+  const input = new Int16Array([10000, 6000, 10000, 6000]);
+  const out = normalizePcm(input);
+  let peak = 0, sum = 0;
+  for (const v of out) { peak = Math.max(peak, Math.abs(v)); sum += v; }
+  if (peak !== 28000) return 'peak ' + peak + ' != 28000';                // нормализован к targetPeak
+  if (Math.abs(sum / out.length) > 1) return 'mean ' + (sum / out.length); // DC снято
+  if (input[0] !== 10000 || input[3] !== 6000) return 'input mutated';     // возвращает новый массив
+  // 2) Тишина проходит без изменений.
+  const silent = new Int16Array([0, 0, 0]);
+  const sOut = normalizePcm(silent);
+  if (sOut.length !== 3 || sOut[0] !== 0 || sOut[2] !== 0) return 'silence not passthrough';
+  // 3) Клиппинг: targetPeak выше диапазона int16 обрезается до [-32768, 32767].
+  const loud = new Int16Array([30000, -30000]);
+  const lOut = normalizePcm(loud, 40000);
+  if (lOut[0] !== 32767 || lOut[1] !== -32768) return 'clamp ' + lOut[0] + '/' + lOut[1];
+  return true;
+});
+
 await T('parseWav отвергает не-WAV и битые заголовки', () => {
   const errs = [];
   try { parseWav(Buffer.from('not a wav file at all!!')); } catch (e) { errs.push(String(e.message)); }
@@ -339,7 +359,7 @@ await T('конвейер синтеза: настоящий сайдкар Astr
     launched = await shimMod.launchSidecar(shim.port);
     const wav = await shimMod.synthesize('Voice self-test. One two three.', { port: launched.capabilityPort, deadlineMs: 60000 });
     const parsed = parseWav(wav);
-    const pcm = toMono48k(parsed);
+    const pcm = normalizePcm(toMono48k(parsed));
     const frames = splitFrames(pcm);
     const opus = loadOpusDefault();
     let encoded = 0;

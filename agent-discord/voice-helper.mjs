@@ -363,6 +363,36 @@ export function toMono48k({ sampleRate, channels, pcm }) {
   return resampled;
 }
 
+// Normalize a PCM buffer for encoding: remove DC offset, then scale so the
+// loudest sample lands at targetPeak (default ~-1.4 dBFS). TTS output is often
+// quiet (peak ~-14 dBFS), which makes Opus quantization noise audible as hiss
+// and crackle; boosting to a healthy level raises SNR and perceived loudness.
+// Clamping guards the (rare) resampler overshoot. Returns a fresh Int16Array.
+export function normalizePcm(pcm, targetPeak = 28000) {
+  const n = pcm.length;
+  if (!n) return pcm;
+  // 1. DC offset: mean of the signal.
+  let sum = 0;
+  for (let i = 0; i < n; i++) sum += pcm[i];
+  const dc = sum / n;
+  // 2. Peak amplitude after DC removal.
+  let peak = 0;
+  for (let i = 0; i < n; i++) {
+    const a = Math.abs(pcm[i] - dc);
+    if (a > peak) peak = a;
+  }
+  if (peak < 1) return pcm; // effectively silence — nothing to boost
+  const gain = targetPeak / peak;
+  const out = new Int16Array(n);
+  for (let i = 0; i < n; i++) {
+    let v = Math.round((pcm[i] - dc) * gain);
+    if (v > 32767) v = 32767;
+    else if (v < -32768) v = -32768;
+    out[i] = v;
+  }
+  return out;
+}
+
 // Split 48 kHz mono PCM into 20 ms frames, zero-padding the last one.
 export function splitFrames(pcm48k) {
   const frames = [];
@@ -388,7 +418,7 @@ export function loadOpusDefault() {
   const enc = new OpusScript(48000, 1, OpusScript.Application.VOIP);
   // High-quality voice settings. opusscript only exposes setBitrate plus the
   // generic encoderCTL(ctl, arg), so the quality knobs go through libopus CTL
-  // request codes: VBR at 96 kbps, max complexity, in-band FEC and a packet-loss
+  // request codes: VBR at 128 kbps, max complexity, in-band FEC and a packet-loss
   // expectation — the "bad radio" artifacts are mostly loss concealment on the
   // UDP path, and FEC bakes redundancy into every packet.
   const set = (ctl, arg) => { try { enc.encoderCTL(ctl, arg); } catch { /* CTL unsupported on this build */ } };
@@ -397,7 +427,7 @@ export function loadOpusDefault() {
   set(4010, 10); // OPUS_SET_COMPLEXITY_REQUEST
   set(4012, 1);  // OPUS_SET_INBAND_FEC_REQUEST
   set(4014, 8);  // OPUS_SET_PACKET_LOSS_PERC_REQUEST — encoder assumes ~8% loss
-  enc.setBitrate(96000);
+  enc.setBitrate(128000);
   return enc;
 }
 
@@ -1181,7 +1211,7 @@ export class VoiceConnection {
   async playUtterance(item) {
     const wav = Buffer.from(item.wavBase64, 'base64');
     const parsed = parseWav(wav);
-    const pcm = toMono48k(parsed);
+    const pcm = normalizePcm(toMono48k(parsed));
     const frames = splitFrames(pcm);
     let opus;
     try { opus = this.loadOpus(); } catch (e) {
