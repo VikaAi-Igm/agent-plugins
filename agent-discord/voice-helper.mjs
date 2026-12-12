@@ -369,7 +369,10 @@ export function splitFrames(pcm48k) {
   for (let pos = 0; pos < pcm48k.length; pos += FRAME_SAMPLES) {
     const chunk = pcm48k.subarray(pos, Math.min(pos + FRAME_SAMPLES, pcm48k.length));
     const frame = Buffer.alloc(FRAME_SAMPLES * 2);
-    Buffer.from(chunk.buffer, chunk.byteOffset, chunk.length).copy(frame);
+    // Buffer.from takes a BYTE length, but chunk.length counts Int16 elements —
+    // passing it directly copies only half of each frame (the rest stays zero).
+    // chunk.byteLength is the element count * 2, i.e. the real byte span.
+    Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength).copy(frame);
     frames.push(frame);
   }
   if (!frames.length) frames.push(Buffer.alloc(FRAME_SAMPLES * 2));
@@ -389,7 +392,7 @@ export function loadOpusDefault() {
   // expectation — the "bad radio" artifacts are mostly loss concealment on the
   // UDP path, and FEC bakes redundancy into every packet.
   const set = (ctl, arg) => { try { enc.encoderCTL(ctl, arg); } catch { /* CTL unsupported on this build */ } };
-  set(4004, 15); // OPUS_SET_MAX_BANDWIDTH_REQUEST — FULLBAND: keep the whole 48 kHz band
+  set(4004, 1105); // OPUS_SET_MAX_BANDWIDTH_REQUEST — OPUS_BANDWIDTH_FULLBAND (20 kHz): keep the whole 48 kHz band
   set(4006, 1);  // OPUS_SET_VBR_REQUEST
   set(4010, 10); // OPUS_SET_COMPLEXITY_REQUEST
   set(4012, 1);  // OPUS_SET_INBAND_FEC_REQUEST
