@@ -1,0 +1,4 @@
+# pnpm settings (the "pnpm" field in package.json is no longer read).
+# Allow @discordjs/opus to run its native build script (node-pre-gyp).
+allowBuilds:
+  '@discordjs/opus': true
