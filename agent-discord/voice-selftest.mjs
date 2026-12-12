@@ -232,7 +232,7 @@ await T('чистые билдеры: discovery, keep-alive, RTP-заголов�
   return (
     disc.length === 74 && disc.readUInt16BE(0) === 1 && disc.readUInt16BE(2) === 70 && disc.readUInt32BE(4) === 123456 &&
     ka.length === 8 && ka.readUInt32LE(0) === 7 &&
-    hdr.length === 12 && hdr[0] === 0x80 && hdr[1] === 120 &&
+    hdr.length === 12 && hdr[0] === 0x80 && hdr[1] === 121 &&
     hdr.readUInt16BE(2) === 4660 && hdr.readUInt32BE(4) === 123456789 && hdr.readUInt32BE(8) === 987654 &&
     pickMode(['xsalsa20_poly1305', 'aead_xchacha20_poly1305_rtpsize']) === 'aead_xchacha20_poly1305_rtpsize' &&
     pickMode(['xsalsa20_poly1305_lite', 'weird']) === 'xsalsa20_poly1305_lite' &&
@@ -417,7 +417,7 @@ await T('VoiceConnection: speak проигрывает RTP-кадры и даё�
   const speakings = ws.instances[1].sent.filter((m) => m.op === 5).map((m) => m.d.speaking);
   if (speakings.length !== 2 || speakings[0] !== 1 || speakings[1] !== 0) return 'speaking flags: ' + JSON.stringify(speakings);
   // RTP stream: 1 join keepalive silence + 5 audio frames + 3 silent tail frames.
-  const rtp = udps[0].sent.filter((s) => s.buf[0] === 0x80 && s.buf[1] === 120);
+  const rtp = udps[0].sent.filter((s) => s.buf[0] === 0x80 && s.buf[1] === 121);
   if (rtp.length !== 9) return 'rtp count ' + rtp.length;
   const seq0 = rtp[0].buf.readUInt16BE(2);
   const ts0 = rtp[0].buf.readUInt32BE(4);

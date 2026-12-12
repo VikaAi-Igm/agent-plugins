@@ -29,7 +29,7 @@
 // discord-api-types voice v4 payload definitions:
 //   voice WS opcodes: Identify=0, SelectProtocol=1, Ready=2, Heartbeat=3,
 //     SessionDescription=4, Speaking=5, HeartbeatAck=6, Resume=7, Hello=8
-//   RTP header: [0]=0x80, [1]=120 (Opus payload type), sequence uint16 BE @2,
+//   RTP header: [0]=0x80, [1]=121 (Opus payload type), sequence uint16 BE @2,
 //     timestamp uint32 BE @4 (+960 per 20 ms frame), ssrc uint32 BE @8
 //   IP discovery: 74-byte request (type=1, length=70, ssrc); response type=2,
 //     ip = bytes 8..NUL, port = last 2 bytes BE
@@ -130,11 +130,12 @@ export function makeKeepalivePacket(counter) {
 }
 
 // 12-byte RTP header for one Opus frame: V=2, no extension/padding/CSRC,
-// payload type 120 (Opus), sequence/timestamp/ssrc big-endian.
+// payload type 121 (Opus — RFC 7587 / Discord standard), sequence/timestamp/ssrc
+// big-endian.
 export function buildRtpHeader({ sequence, timestamp, ssrc }) {
   const buf = Buffer.alloc(12);
   buf[0] = 0x80;
-  buf[1] = 120;
+  buf[1] = 121;
   buf.writeUInt16BE(sequence & 0xffff, 2);
   buf.writeUInt32BE(timestamp >>> 0, 4);
   buf.writeUInt32BE(ssrc >>> 0, 8);
@@ -302,18 +303,28 @@ const RESAMPLE_WINDOW = 12;
 const resampleKernelCache = new Map();
 
 function resampleWeights(ratio, frac) {
-  const f = 0.5 / Math.max(1, ratio); // sinc cutoff, in source-sample cycles
+  // Sinc cutoff: the kernel sinc(f·d) passes |ν| < f/2 cycles per source
+  // sample. Upsampling (ratio ≤ 1) must keep the whole source band up to
+  // 0.5 cyc/sample (its Nyquist) → f = 1; downsampling (ratio > 1) must cut
+  // at the output Nyquist in source-sample units → f = 1/ratio. The previous
+  // f = 0.5/max(1,ratio) low-passed everything at ~11 kHz — the muffled
+  // "bad radio" hoarseness. Normalising the taps to sum to 1 gives unity DC
+  // gain at every interpolation phase, so no amplitude warble is added.
+  const f = 1 / Math.max(1, ratio);
   const key = ratio + '|' + Math.round(frac * 1e6);
   let w = resampleKernelCache.get(key);
   if (w) return w;
   w = new Float64Array(RESAMPLE_TAPS);
   const lead = RESAMPLE_TAPS / 2 - 1; // first tap sits at lo - lead
+  let sum = 0;
   for (let j = 0; j < RESAMPLE_TAPS; j++) {
     const d = frac + lead - j; // tap distance from the interpolation point
     const fd = f * d;
     const s = fd === 0 ? 1 : Math.sin(Math.PI * fd) / (Math.PI * fd);
     w[j] = s * (0.42 + 0.5 * Math.cos(Math.PI * d / RESAMPLE_WINDOW) + 0.08 * Math.cos(2 * Math.PI * d / RESAMPLE_WINDOW));
+    sum += w[j];
   }
+  if (sum !== 0) for (let j = 0; j < RESAMPLE_TAPS; j++) w[j] /= sum;
   resampleKernelCache.set(key, w);
   return w;
 }
@@ -372,12 +383,18 @@ export function splitFrames(pcm48k) {
 export function loadOpusDefault() {
   const OpusScript = require('opusscript');
   const enc = new OpusScript(48000, 1, OpusScript.Application.VOIP);
-  // High-quality voice settings: the libopus defaults are tuned for the
-  // smallest bitrate, which comes across as "bad radio" hiss on Discord.
-  // 96 kbps mono at max complexity is well inside Discord's speech budget.
-  try { enc.setBitrate(96000); } catch { /* CTL unavailable on this build */ }
-  try { enc.setComplexity(10); } catch { /* optional */ }
-  try { enc.setVBR(true); } catch { /* optional */ }
+  // High-quality voice settings. opusscript only exposes setBitrate plus the
+  // generic encoderCTL(ctl, arg), so the quality knobs go through libopus CTL
+  // request codes: VBR at 96 kbps, max complexity, in-band FEC and a packet-loss
+  // expectation — the "bad radio" artifacts are mostly loss concealment on the
+  // UDP path, and FEC bakes redundancy into every packet.
+  const set = (ctl, arg) => { try { enc.encoderCTL(ctl, arg); } catch { /* CTL unsupported on this build */ } };
+  set(4004, 15); // OPUS_SET_MAX_BANDWIDTH_REQUEST — FULLBAND: keep the whole 48 kHz band
+  set(4006, 1);  // OPUS_SET_VBR_REQUEST
+  set(4010, 10); // OPUS_SET_COMPLEXITY_REQUEST
+  set(4012, 1);  // OPUS_SET_INBAND_FEC_REQUEST
+  set(4014, 8);  // OPUS_SET_PACKET_LOSS_PERC_REQUEST — encoder assumes ~8% loss
+  enc.setBitrate(96000);
   return enc;
 }
 
