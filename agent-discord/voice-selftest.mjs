@@ -375,7 +375,7 @@ await T('VoiceConnection: полный handshake join → ready (фейковы�
   main.feed({ op: 0, t: 'VOICE_SERVER_UPDATE', s: 3, d: { token: 'vtok', endpoint: 'vc1.voice.discord.media' } });
   if (ws.instances.length !== 2) return 'voice ws not created';
   const voice = ws.instances[1];
-  if (voice.url !== 'wss://vc1.voice.discord.media?v=4') return 'voice url ' + voice.url;
+  if (voice.url !== 'wss://vc1.voice.discord.media?v=8') return 'voice url ' + voice.url;
   voice.open();
   const vIdent = voice.sent.find((m) => m.op === 0);
   if (!vIdent || vIdent.d.server_id !== 'g1' || vIdent.d.user_id !== SELF || vIdent.d.session_id !== 'sess1' || vIdent.d.token !== 'vtok') return 'voice identify: ' + JSON.stringify(vIdent);
@@ -571,11 +571,11 @@ await T('DAVE: бинарный диспетчер op25/27/29/30 → метод�
     b.writeUInt16BE(7, 0); b.writeUInt8(opcode, 2); payload.copy(b, 3);
     return b;
   };
-  const tid = Buffer.alloc(4); tid.writeUInt32BE(3, 0);
+  const tid = Buffer.alloc(2); tid.writeUInt16BE(3, 0);
   voice.feedBinary(frame(25, Buffer.from('ext')));
   voice.feedBinary(frame(27, Buffer.concat([Buffer.from([0]), Buffer.from('props')])));
   voice.feedBinary(frame(29, Buffer.concat([tid, Buffer.from('commit-msg')])));
-  voice.feedBinary(frame(30, Buffer.from('welcome-msg')));
+  voice.feedBinary(frame(30, Buffer.concat([tid, Buffer.from('welcome-msg')])));
   const binary = voice.sent.filter((m) => Buffer.isBuffer(m));
   const op26 = binary.find((b) => b.readUInt8(0) === 26);
   const op28 = binary.find((b) => b.readUInt8(0) === 28);

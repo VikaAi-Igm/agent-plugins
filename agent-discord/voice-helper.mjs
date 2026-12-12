@@ -585,7 +585,7 @@ export class VoiceConnection {
   // ------------------------------------------------------------ voice gateway
   connectVoiceGateway() {
     const gen = ++this.voiceWsGen;
-    this.voiceWs = new this.WebSocketImpl('wss://' + this.endpoint + '?v=4');
+    this.voiceWs = new this.WebSocketImpl('wss://' + this.endpoint + '?v=8');
     this.voiceWs.onmessage = async (ev) => {
       if (gen !== this.voiceWsGen) return;
       const data = ev.data;
@@ -696,17 +696,19 @@ export class VoiceConnection {
         // gateway to push an external-sender package first.
         if (this.daveVersion > 0) this.initiateDave();
         return;
-      case 21: // DAVE prepare-transition: { protocol_version, transition_id }
-        if (d && d.transition_id != null) this.daveTransitionId = Number(d.transition_id);
+      case 21: { // DAVE prepare-transition: { protocol_version, transition_id }
+        const tid = d && d.transition_id != null ? Number(d.transition_id) : 0;
+        const ver = Number((d && d.protocol_version) || this.daveVersion) || this.daveVersion;
+        this.daveTransitionId = tid;
         if (this.daveSession) {
-          try {
-            this.daveSession.prepareTransition(
-              this.daveTransitionId || 0,
-              Number((d && d.protocol_version) || this.daveVersion) || this.daveVersion,
-            );
-          } catch (e) { this.warn('dave prepareTransition op21 failed: ' + String((e && e.message) || e)); }
+          try { this.daveSession.prepareTransition(tid, ver); }
+          catch (e) { this.warn('dave prepareTransition op21 failed: ' + String((e && e.message) || e)); }
         }
+        // Transition ID 0 is a (re)initialization that davey executes inside
+        // prepareTransition; any other id needs an explicit "ready" from us.
+        if (tid !== 0) this.sendDaveReady(tid);
         return;
+      }
       case 22: // DAVE execute-transition: { transition_id }
         if (this.daveSession) {
           try { this.daveSession.executeTransition(Number((d && d.transition_id) || 0)); }
@@ -822,17 +824,15 @@ export class VoiceConnection {
   sendDaveCommitWelcome(commit, welcome) {
     if (!this.voiceWs || this.voiceWs.readyState !== 1) return;
     try {
-      const w = welcome || Buffer.alloc(0);
-      // [opcode=28][commit_len u16 BE][commit][welcome_len u16 BE][welcome]
-      const frame = Buffer.alloc(1 + 2 + commit.length + 2 + w.length);
-      let off = 0;
-      frame.writeUInt8(28, off); off += 1;
-      frame.writeUInt16BE(commit.length, off); off += 2;
-      commit.copy(frame, off); off += commit.length;
-      frame.writeUInt16BE(w.length, off); off += 2;
-      w.copy(frame, off);
+      // op 28 payload is the commit followed by the welcome (when present),
+      // concatenated with no length prefixes — the gateway splits them by MLS
+      // message framing.
+      const payload = welcome && welcome.length ? Buffer.concat([commit, welcome]) : commit;
+      const frame = Buffer.alloc(1 + payload.length);
+      frame.writeUInt8(28, 0);
+      payload.copy(frame, 1);
       this.voiceWs.send(frame);
-      this.warn('dave -> op28 commit len=' + commit.length + ' welcome len=' + w.length);
+      this.warn('dave -> op28 commit len=' + commit.length + ' welcome len=' + (welcome ? welcome.length : 0));
     } catch (e) {
       this.warn('dave commit-welcome send failed: ' + String((e && e.message) || e));
     }
@@ -840,17 +840,19 @@ export class VoiceConnection {
 
   handleDaveAnnounceCommit(payload) {
     const session = this.daveSession;
-    if (!session || payload.length < 4) return;
-    // [transition_id uint32 BE][commit bytes]
-    const transitionId = payload.readUInt32BE(0);
-    const commit = payload.subarray(4);
+    if (!session || payload.length < 2) return;
+    // [transition_id uint16 BE][commit bytes]
+    const transitionId = payload.readUInt16BE(0);
+    const commit = payload.subarray(2);
     this.daveTransitionId = transitionId;
     this.warn('dave <- op29 announce-commit transition=' + transitionId + ' len=' + commit.length);
     try {
       const shouldPrepare = session.processCommit(commit);
       if (shouldPrepare) {
         session.prepareTransition(transitionId, this.daveVersion);
-        this.sendDaveReady(transitionId);
+        // Transition ID 0 is executed by davey inside prepareTransition; any other
+        // id needs an explicit "ready" before the gateway executes it.
+        if (transitionId !== 0) this.sendDaveReady(transitionId);
       }
     } catch (e) {
       this.warn('dave processCommit failed: ' + String((e && e.message) || e));
@@ -860,13 +862,15 @@ export class VoiceConnection {
 
   handleDaveWelcome(payload) {
     const session = this.daveSession;
-    if (!session) return;
-    this.warn('dave <- op30 welcome len=' + payload.length);
+    if (!session || payload.length < 2) return;
+    // [transition_id uint16 BE][welcome bytes]
+    const transitionId = payload.readUInt16BE(0);
+    const welcome = payload.subarray(2);
+    this.warn('dave <- op30 welcome transition=' + transitionId + ' len=' + welcome.length);
     try {
-      session.processWelcome(payload, this.daveRecognizedUsers());
-      const tid = this.daveTransitionId != null ? this.daveTransitionId : 0;
-      session.prepareTransition(tid, this.daveVersion);
-      this.sendDaveReady(tid);
+      session.processWelcome(welcome, this.daveRecognizedUsers());
+      session.prepareTransition(transitionId, this.daveVersion);
+      if (transitionId !== 0) this.sendDaveReady(transitionId);
     } catch (e) {
       this.warn('dave processWelcome failed: ' + String((e && e.message) || e));
       this.sendDaveInvalidCommitWelcome();
