@@ -442,12 +442,15 @@ class AgentDiscord {
     }
     if (kind === 'user_speech') return; // diagnostics only; voiceLogLine already logged it
     if (kind === 'transcript') {
-      v.lastTranscript = {
-        text: String(obj.text || ''),
-        username: String(obj.username || ''),
-        userId: String(obj.userId || ''),
-        ts: Date.now(),
-      };
+      const text = String(obj.text || '').trim();
+      if (text) {
+        v.lastTranscript = {
+          text,
+          username: String(obj.username || ''),
+          userId: String(obj.userId || ''),
+          ts: Date.now(),
+        };
+      }
       const ev = this.ingestVoice(obj);
       if (ev) {
         this.live.push(ev);

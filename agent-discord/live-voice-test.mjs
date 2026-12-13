@@ -151,7 +151,7 @@ try {
 
   if (listenMode) {
     const waitMs = Number(process.env.LIVE_LISTEN_WAIT) || 60000;
-    const tr = await waitFor((ev) => ev.event === 'transcript', waitMs, 'transcript');
+    const tr = await waitFor((ev) => ev.event === 'transcript' && ev.text, waitMs, 'transcript');
     log('TRANSCRIPT from ' + (tr.username || tr.userId) + ': "' + tr.text + '" (STT ' + tr.durationMs + 'ms, audio ' + tr.audioMs + 'ms)');
   }
 

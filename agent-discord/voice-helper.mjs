@@ -551,6 +551,7 @@ export class VoiceConnection {
     const decoder = new prismOpus.Decoder({ rate: 48000, channels: 2, frameSize: 960 });
     const entry = { userId, stream, decoder, chunks: [] };
     this.listenStreams.set(userId, entry);
+    this.emit('user_subscribed', { userId });
     stream.on('error', (e) => this.warn('receive stream error (' + userId + '): ' + String((e && e.message) || e)));
     decoder.on('data', (c) => { entry.chunks.push(c); });
     // Natural end (AfterSilence) → pipe ends the decoder → flush → phrase done.
