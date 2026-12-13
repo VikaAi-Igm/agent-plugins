@@ -111,6 +111,16 @@ try {
   await waitFor((ev) => ev.event === 'voice_ready', 90000, 'voice_ready');
   log('voice_ready — bot is in the channel');
 
+  // Ears phase (optional): LIVE_LISTEN=1 makes the bot listen for a human
+  // phrase and report the transcript. The bot's own TTS is filtered out, so
+  // only a human utterance produces a transcript.
+  const listenMode = process.env.LIVE_LISTEN === '1';
+  if (listenMode) {
+    send({ cmd: 'listen', silenceMs: 300, language: 'ru', model: 'base' });
+    await waitFor((ev) => ev.event === 'listening', 15000, 'listening');
+    log('listening — say a phrase in the channel (waiting up to ' + ((Number(process.env.LIVE_LISTEN_WAIT) || 60000) / 1000) + 's)');
+  }
+
   const phrases = [
     { id: 'p1', text: 'Привет, это Грейс.' },
     { id: 'p2', text: 'Проверка голосовой связи. Если слышно — интеграция работает.' },
@@ -138,6 +148,12 @@ try {
   await waitFor((ev) => ev.event === 'speech_done' && ev.id === 'q1', 120000, 'q1 done');
   await waitFor((ev) => ev.event === 'speech_done' && ev.id === 'q2', 120000, 'q2 done');
   log('queue: q1 and q2 played sequentially');
+
+  if (listenMode) {
+    const waitMs = Number(process.env.LIVE_LISTEN_WAIT) || 60000;
+    const tr = await waitFor((ev) => ev.event === 'transcript', waitMs, 'transcript');
+    log('TRANSCRIPT from ' + (tr.username || tr.userId) + ': "' + tr.text + '" (STT ' + tr.durationMs + 'ms, audio ' + tr.audioMs + 'ms)');
+  }
 
   send({ cmd: 'leave' });
   await waitFor((ev) => ev.event === 'voice_left', 15000, 'voice_left');

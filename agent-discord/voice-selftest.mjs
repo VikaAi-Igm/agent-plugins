@@ -13,7 +13,7 @@ import { GatewayIntentBits } from 'discord.js';
 const TOKEN = 'mock-token-123';
 
 const {
-  VoiceConnection, parseWav, toMono48k, normalizePcm, encodeWav,
+  VoiceConnection, parseWav, toMono, toMono48k, toStt16k, toSttWav, normalizePcm, encodeWav,
 } = await import('./voice-helper.mjs');
 
 const results = [];
@@ -236,6 +236,41 @@ await T('speak preprocessing: WAV → mono 48 kHz normalized WAV', () => {
   let peak = 0;
   for (let i = 0; i < out.pcm.length; i++) peak = Math.max(peak, Math.abs(out.pcm[i]));
   return (peak >= 27000 && peak <= 28100) || 'peak not normalized: ' + peak;
+});
+
+// ------------------------------------------------------------------ STT path
+await T('toStt16k: stereo 48 kHz → mono 16 kHz (downmix + decimate)', () => {
+  // 1 second of stereo 48 kHz → 1 second of mono 16 kHz = 16000 samples.
+  const pcm = Int16Array.from({ length: 48000 * 2 }, (_, i) => (i % 2 === 0 ? 8000 : -8000));
+  const out = toStt16k({ sampleRate: 48000, channels: 2, pcm });
+  return (out.length >= 15990 && out.length <= 16010) || 'len=' + out.length + ' expected ~16000';
+});
+
+await T('toSttWav: raw decoder PCM → valid 16 kHz mono WAV', () => {
+  // 0.5 s of stereo 48 kHz 16-bit interleaved (the prism-media decoder output).
+  const frames = 24000;
+  const buf = Buffer.alloc(frames * 4);
+  for (let i = 0; i < frames; i++) {
+    const v = Math.round(Math.sin(i / 20) * 10000);
+    buf.writeInt16LE(v, i * 4);
+    buf.writeInt16LE(v, i * 4 + 2);
+  }
+  const wav = toSttWav(buf, { sampleRate: 48000, channels: 2 });
+  const out = parseWav(wav);
+  return (out.sampleRate === 16000 && out.channels === 1 && out.pcm.length >= 7990 && out.pcm.length <= 8010)
+    || 'sr=' + out.sampleRate + ' ch=' + out.channels + ' n=' + out.pcm.length;
+});
+
+await T('toMono: generic target rate (pass-through when already mono at target)', () => {
+  const pcm = Int16Array.from({ length: 16000 }, (_, i) => i % 100);
+  const out = toMono({ sampleRate: 16000, channels: 1, pcm }, 16000);
+  return (out === pcm || (out.length === pcm.length && out[0] === pcm[0])) || 'pass-through broken';
+});
+
+await T('VoiceConnection.listen: before join throws "not in a voice channel"', () => {
+  const conn = new VoiceConnection({ token: TOKEN, onEvent: () => {} });
+  try { conn.listen({}); return 'listen-before-join did not throw'; }
+  catch (e) { return /voice channel/i.test(String((e && e.message) || e)) || 'wrong error: ' + e; }
 });
 
 // ---------------------------------------------------------------------- итог

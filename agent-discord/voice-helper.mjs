@@ -11,19 +11,23 @@
 //                                           to the DISCORD_TOKEN env var)
 //   {"cmd":"join","channelId","guildId"}  — join a voice channel
 //   {"cmd":"speak","id","wavBase64"}      — play a 16-bit PCM WAV as speech
+//   {"cmd":"listen","silenceMs"?,"language"?,"model"?} — start listening (STT)
+//   {"cmd":"unlisten"}                    — stop listening (sidecar stays warm)
 //   {"cmd":"leave"}                       — leave the voice channel
 //
 // Events emitted on stdout: hello, voice_state, voice_ready, speech_started,
-// speech_done, speech_failed, voice_left, voice_lost, warn.
+// speech_done, speech_failed, voice_left, voice_lost, warn, listening,
+// unlistened, user_speech, transcript, stt_failed, stt_state.
 //
 // The pure audio helpers (parseWav / toMono48k / normalizePcm / encodeWav) are
 // exported so the selftest can exercise them without a live connection.
 
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
+import { spawn } from 'node:child_process';
 import { writeFileSync, mkdirSync, unlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { Client, GatewayIntentBits } from 'discord.js';
 import {
   joinVoiceChannel,
@@ -32,8 +36,10 @@ import {
   VoiceConnectionStatus,
   AudioPlayerStatus,
   NoSubscriberBehavior,
+  EndBehaviorType,
   entersState,
 } from '@discordjs/voice';
+import { opus as prismOpus } from 'prism-media';
 
 const MAX_CONTROL_LINE = 64 * 1024;
 const MAX_SPEAK_LINE = 16 * 1024 * 1024; // a speak line carries a whole WAV in base64
@@ -98,8 +104,9 @@ export function parseWav(buf) {
   return { sampleRate: fmt.sampleRate, channels: fmt.channels, bits: fmt.bits, pcm: samples };
 }
 
-// Mix down to mono and resample to 48 kHz. Already-48k mono input passes
-// through untouched. Returns a fresh Int16Array.
+// Mix down to mono and resample to the target rate (default 48 kHz). Input
+// that is already at the target rate and mono passes through untouched.
+// Returns a fresh Int16Array.
 //
 // Resampling uses a windowed-sinc (Blackman) fractional-interpolation kernel:
 // plain linear interpolation leaves strong imaging artifacts in the 8-14 kHz
@@ -134,7 +141,7 @@ function resampleWeights(ratio, frac) {
   return w;
 }
 
-export function toMono48k({ sampleRate, channels, pcm }) {
+export function toMono({ sampleRate, channels, pcm }, targetRate = 48000) {
   let mono = pcm;
   if (channels > 1) {
     mono = new Int16Array(pcm.length / channels);
@@ -144,8 +151,8 @@ export function toMono48k({ sampleRate, channels, pcm }) {
       mono[i] = Math.round(sum / channels);
     }
   }
-  if (sampleRate === 48000) return mono;
-  const ratio = sampleRate / 48000;
+  if (sampleRate === targetRate) return mono;
+  const ratio = sampleRate / targetRate;
   const outLen = Math.max(1, Math.floor(mono.length / ratio));
   const resampled = new Int16Array(outLen);
   const lead = RESAMPLE_TAPS / 2 - 1;
@@ -167,6 +174,10 @@ export function toMono48k({ sampleRate, channels, pcm }) {
   }
   return resampled;
 }
+
+// Convenience wrappers: the playback path targets 48 kHz, the STT path 16 kHz.
+export function toMono48k(input) { return toMono(input, 48000); }
+export function toStt16k(input) { return toMono(input, 16000); }
 
 // Normalize a PCM buffer for playback: remove DC offset, then scale so the
 // loudest sample lands at targetPeak (default ~-1.4 dBFS). TTS output is often
@@ -223,6 +234,20 @@ export function encodeWav({ sampleRate, channels, pcm }) {
   return buf;
 }
 
+// Convert raw 16-bit PCM as produced by the prism-media Opus decoder
+// (interleaved, default 48 kHz stereo) into the 16 kHz mono WAV that the STT
+// sidecar (faster-whisper) expects. Returns a RIFF/WAVE Buffer.
+export function toSttWav(pcmBuffer, opts = {}) {
+  const sampleRate = opts.sampleRate || 48000;
+  const channels = opts.channels || 2;
+  const buf = Buffer.isBuffer(pcmBuffer) ? pcmBuffer : Buffer.from(pcmBuffer);
+  // 16-bit little-endian samples; guard the (rare) odd byte offset.
+  const aligned = buf.byteOffset % 2 === 0 ? buf : Buffer.from(buf);
+  const pcm = new Int16Array(aligned.buffer, aligned.byteOffset, aligned.length >> 1);
+  const mono = toStt16k({ sampleRate, channels, pcm });
+  return encodeWav({ sampleRate: 16000, channels: 1, pcm: mono });
+}
+
 // --- the connection class (built on @discordjs/voice) ------------------------
 
 export class VoiceConnection {
@@ -237,6 +262,14 @@ export class VoiceConnection {
     this.tempDir = null;
     this.queue = []; // pending utterances while the player is busy
     this.current = null; // the utterance currently playing
+    // Listening (STT) state.
+    this.listening = false;
+    this.listenOptions = { silenceMs: 300, language: 'ru', model: 'base', python: '' };
+    this.listenStreams = new Map(); // userId → { userId, stream, decoder, chunks }
+    this.stt = null; // { proc, pending: Map<id, meta>, ended, stderrTail }
+    this.sttSeq = 0;
+    this._ssrcBound = false;
+    this._ssrcHandlers = null;
   }
 
   emit(event, data = {}) {
@@ -426,7 +459,264 @@ export class VoiceConnection {
     if (next) this.playItem(next);
   }
 
+  // --- listening (STT) -------------------------------------------------------
+
+  // Start listening: subscribe to every speaking participant (except ourselves)
+  // and run each finished phrase through the STT sidecar. Idempotent — calling
+  // it again just updates the options for the next subscription.
+  listen({ silenceMs, language, model, python } = {}) {
+    if (this.state !== 'ready' || !this.connection) throw new Error('not in a voice channel (call join first)');
+    if (silenceMs != null && Number.isFinite(Number(silenceMs))) {
+      this.listenOptions.silenceMs = Math.max(100, Math.min(5000, Math.trunc(Number(silenceMs))));
+    }
+    if (language) this.listenOptions.language = String(language);
+    if (model) this.listenOptions.model = String(model);
+    if (python) this.listenOptions.python = String(python);
+    if (this.listening) return;
+    this.listening = true;
+    this.bindSsrc();
+    this.ensureStt(); // spawn the sidecar; the model loads in the background
+    this.emit('listening', {
+      silenceMs: this.listenOptions.silenceMs,
+      language: this.listenOptions.language,
+      model: this.listenOptions.model,
+    });
+  }
+
+  // Stop listening (tear down the receive streams). The STT sidecar stays alive
+  // so a later listen does not pay for the model again.
+  unlisten() {
+    if (!this.listening) return;
+    this.listening = false;
+    this.unbindSsrc();
+    for (const userId of Array.from(this.listenStreams.keys())) this.teardownUser(userId);
+    this.emit('unlistened', {});
+  }
+
+  // Hook the receiver's SSRC map: Discord sends a Speaking packet (op 4) when a
+  // participant starts/stops speaking, so speakers are discovered dynamically
+  // and each one gets a receive subscription (skipping ourselves — no echo).
+  bindSsrc() {
+    if (this._ssrcBound || !this.connection) return;
+    const sm = this.connection.receiver.ssrcMap;
+    this._ssrcHandlers = {
+      create: (data) => this.onSsrcSeen(data),
+      update: (existing, data) => this.onSsrcSeen(data),
+      delete: (data) => this.onSsrcGone(data),
+    };
+    sm.on('create', this._ssrcHandlers.create);
+    sm.on('update', this._ssrcHandlers.update);
+    sm.on('delete', this._ssrcHandlers.delete);
+    this._ssrcBound = true;
+    // Catch speakers who were already talking when we started listening.
+    if (sm.map && typeof sm.map.values === 'function') {
+      for (const data of sm.map.values()) this.onSsrcSeen(data);
+    }
+  }
+
+  unbindSsrc() {
+    if (!this._ssrcBound) return;
+    const sm = this.connection && this.connection.receiver && this.connection.receiver.ssrcMap;
+    if (sm && this._ssrcHandlers) {
+      sm.off('create', this._ssrcHandlers.create);
+      sm.off('update', this._ssrcHandlers.update);
+      sm.off('delete', this._ssrcHandlers.delete);
+    }
+    this._ssrcHandlers = null;
+    this._ssrcBound = false;
+  }
+
+  onSsrcSeen(data) {
+    if (!this.listening || !data || !data.userId) return;
+    const userId = String(data.userId);
+    if (!userId || userId === this.selfId) return; // never listen to ourselves
+    this.subscribeUser(userId);
+  }
+
+  onSsrcGone(data) {
+    if (!data || !data.userId) return;
+    const userId = String(data.userId);
+    if (this.listenStreams.has(userId)) this.teardownUser(userId);
+  }
+
+  // Subscribe to one participant: opus stream → prism decoder → PCM phrase
+  // buffer. The stream ends after `silenceMs` of silence (AfterSilence); the
+  // decoder then flushes and onPhraseEnd turns the buffer into a transcript.
+  subscribeUser(userId) {
+    if (!this.listening || !this.connection) return;
+    if (this.listenStreams.has(userId)) return;
+    const stream = this.connection.receiver.subscribe(userId, {
+      end: { behavior: EndBehaviorType.AfterSilence, duration: this.listenOptions.silenceMs },
+    });
+    const decoder = new prismOpus.Decoder({ rate: 48000, channels: 2, frameSize: 960 });
+    const entry = { userId, stream, decoder, chunks: [] };
+    this.listenStreams.set(userId, entry);
+    stream.on('error', (e) => this.warn('receive stream error (' + userId + '): ' + String((e && e.message) || e)));
+    decoder.on('data', (c) => { entry.chunks.push(c); });
+    // Natural end (AfterSilence) → pipe ends the decoder → flush → phrase done.
+    stream.pipe(decoder);
+    decoder.on('end', () => this.onPhraseEnd(entry));
+    decoder.on('error', (e) => {
+      this.warn('opus decoder error (' + userId + '): ' + String((e && e.message) || e));
+      this.teardownUser(userId);
+      if (this.listening) this.subscribeUser(userId); // keep listening
+    });
+    // When the receive stream closes (phrase ended or user gone) and we are
+    // still listening, open a fresh subscription for the next phrase. The
+    // receiver removes its own subscription on close before this fires.
+    stream.on('close', () => {
+      if (!this.listening) return;
+      const cur = this.listenStreams.get(userId);
+      if (cur && cur.stream === stream) {
+        this.listenStreams.delete(userId);
+        this.subscribeUser(userId);
+      }
+    });
+  }
+
+  teardownUser(userId) {
+    const entry = this.listenStreams.get(userId);
+    if (!entry) return;
+    this.listenStreams.delete(userId);
+    try { entry.stream.destroy(); } catch { /* best effort */ }
+    try { entry.decoder.destroy(); } catch { /* best effort */ }
+  }
+
+  // A phrase is complete (the receive stream ended after silence): turn the
+  // buffered PCM into a 16 kHz mono WAV and hand it to the STT sidecar.
+  onPhraseEnd(entry) {
+    const pcm = Buffer.concat(entry.chunks);
+    entry.chunks = [];
+    // stereo 16-bit 48 kHz → 192000 bytes per second of audio
+    const audioMs = Math.round(pcm.length / 192);
+    if (pcm.length < 192 * 400) return; // shorter than ~0.4 s — noise, skip STT
+    this.emit('user_speech', { userId: entry.userId, audioMs });
+    this.prepareStt(entry.userId, pcm, audioMs).catch((e) => {
+      this.warn('stt prepare failed (' + entry.userId + '): ' + String((e && e.message) || e));
+    });
+  }
+
+  async prepareStt(userId, pcm, audioMs) {
+    const username = await this.resolveUsername(userId);
+    const id = 't' + (++this.sttSeq) + '-' + Date.now();
+    const wav = toSttWav(pcm, { sampleRate: 48000, channels: 2 });
+    const wavPath = join(this.ensureTempDir(), 'stt-' + id + '.wav');
+    writeFileSync(wavPath, wav);
+    const stt = this.ensureStt();
+    stt.pending.set(id, { userId, username, audioMs, wavPath, language: this.listenOptions.language });
+    this.writeStt(stt, { cmd: 'transcribe', id, wavPath, language: this.listenOptions.language });
+  }
+
+  // Best-effort display name for a speaker (cache first, REST fallback).
+  async resolveUsername(userId) {
+    try {
+      const cached = this.client && this.client.users.cache.get(userId);
+      if (cached && cached.username) return String(cached.username);
+      const user = await this.client.users.fetch(userId);
+      return String((user && user.username) || '');
+    } catch { return ''; }
+  }
+
+  // --- STT sidecar (faster-whisper) -------------------------------------------
+
+  // Spawn (or reuse) the Python STT sidecar. The model loads in the background;
+  // transcriptions queue until it is ready.
+  ensureStt() {
+    if (this.stt && !this.stt.ended) return this.stt;
+    const script = join(dirname(fileURLToPath(import.meta.url)), 'stt-sidecar.py');
+    const py = this.listenOptions.python || process.env.STT_PYTHON || 'python';
+    const proc = spawn(py, [script], {
+      env: {
+        ...process.env,
+        STT_MODEL: this.listenOptions.model,
+        STT_LANGUAGE: this.listenOptions.language,
+        STT_DEVICE: process.env.STT_DEVICE || 'cpu',
+        STT_COMPUTE: process.env.STT_COMPUTE || 'int8',
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const stt = { proc, pending: new Map(), ended: false, stderrTail: '' };
+    this.stt = stt;
+    this.emit('stt_state', { stage: 'sidecar-starting', model: this.listenOptions.model, python: py });
+    let buf = '';
+    proc.stdout.on('data', (chunk) => {
+      buf += String(chunk);
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        let obj;
+        try { obj = JSON.parse(line); } catch { this.warn('stt sidecar: non-JSON line: ' + line.slice(0, 120)); continue; }
+        this.onSttLine(stt, obj);
+      }
+    });
+    proc.stderr.on('data', (chunk) => {
+      stt.stderrTail = (stt.stderrTail + String(chunk)).slice(-2000); // keep the tail for diagnostics
+    });
+    proc.on('error', (e) => {
+      stt.ended = true;
+      this.warn('stt sidecar spawn error: ' + String((e && e.message) || e) + ' (is Python installed and on PATH?)');
+      this.failPendingStt(stt, 'sidecar spawn failed');
+    });
+    proc.on('exit', (code) => {
+      if (stt.ended) return;
+      stt.ended = true;
+      this.stt = null;
+      this.emit('stt_state', { stage: 'sidecar-exited', code: code == null ? -1 : code, stderr: stt.stderrTail.slice(-300) });
+      this.failPendingStt(stt, 'sidecar exited (code ' + String(code) + ')');
+    });
+    return stt;
+  }
+
+  writeStt(stt, obj) {
+    if (!stt.proc.stdin || !stt.proc.stdin.writable) throw new Error('stt sidecar stdin closed');
+    stt.proc.stdin.write(JSON.stringify(obj) + '\n');
+  }
+
+  onSttLine(stt, obj) {
+    const type = String(obj.type || '');
+    if (type === 'ready' || type === 'model-loading') {
+      this.emit('stt_state', { stage: type, model: obj.model || this.listenOptions.model });
+      return;
+    }
+    if (obj.id && stt.pending.has(String(obj.id))) {
+      const id = String(obj.id);
+      const p = stt.pending.get(id);
+      stt.pending.delete(id);
+      try { unlinkSync(p.wavPath); } catch { /* best effort */ }
+      if (obj.error) {
+        this.emit('stt_failed', { id, userId: p.userId, error: String(obj.error) });
+      } else {
+        this.emit('transcript', {
+          id,
+          userId: p.userId,
+          username: p.username || '',
+          text: String(obj.text == null ? '' : obj.text),
+          language: String(obj.language || p.language || ''),
+          durationMs: Number(obj.durationMs) || 0,
+          audioMs: p.audioMs || 0,
+        });
+      }
+    }
+  }
+
+  failPendingStt(stt, reason) {
+    for (const [id, p] of stt.pending) {
+      try { unlinkSync(p.wavPath); } catch { /* best effort */ }
+      this.emit('stt_failed', { id, userId: p.userId, error: reason });
+    }
+    stt.pending.clear();
+  }
+
   leave() {
+    // Stop listening first so the receive streams do not try to finalize while
+    // the connection is being torn down.
+    if (this.listening) {
+      this.listening = false;
+      this.unbindSsrc();
+      for (const userId of Array.from(this.listenStreams.keys())) this.teardownUser(userId);
+    }
     // Detach the queue first so the player-stop state change doesn't try to
     // finish or advance utterances.
     for (const item of this.queue) { try { unlinkSync(item.tempPath); } catch { /* best effort */ } }
@@ -447,6 +737,12 @@ export class VoiceConnection {
 
   destroy() {
     this.leave();
+    // Kill the STT sidecar so the loaded model does not linger in memory.
+    if (this.stt && this.stt.proc) {
+      try { this.stt.proc.stdin.end(); } catch { /* best effort */ }
+      try { this.stt.proc.kill(); } catch { /* best effort */ }
+      this.stt = null;
+    }
     if (this.client) {
       try { this.client.destroy(); } catch { /* best effort */ }
       this.client = null;
@@ -495,6 +791,12 @@ if (isMain) {
             break;
           case 'speak':
             conn.speak({ id: cmd.id, wavBase64: cmd.wavBase64 });
+            break;
+          case 'listen':
+            conn.listen({ silenceMs: cmd.silenceMs, language: cmd.language, model: cmd.model, python: cmd.python });
+            break;
+          case 'unlisten':
+            conn.unlisten();
             break;
           case 'leave':
             conn.leave();

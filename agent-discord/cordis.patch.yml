@@ -50,3 +50,12 @@
         voiceHelperPath: ''
         joinTimeoutMs: 20000
         speakTimeoutMs: 180000
+        # Уши (STT): бот слушает голосовой канал и распознаёт речь участников.
+        # voiceWakeOn: 'all' — каждый транскрипт будит агента; 'name' — только
+        # с именем бота; 'off' — только лог. sttModel — модель faster-whisper
+        # (tiny/base/small/medium), sttLanguage — язык распознавания по умолчанию.
+        voiceListenEnabled: true
+        voiceWakeOn: 'all'
+        sttModel: 'base'
+        sttLanguage: 'ru'
+        sttSilenceMs: 300

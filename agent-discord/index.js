@@ -71,6 +71,11 @@ const DEFAULTS = {
   voiceDir: 'C:/Users/Sharki/Documents/deepseek-harness/default-workspace/astra-ref/voice',
   voiceDefaultChannelId: '',
   voiceHelperPath: '',
+  voiceListenEnabled: true,
+  voiceWakeOn: 'all',
+  sttModel: 'base',
+  sttLanguage: 'ru',
+  sttSilenceMs: 300,
   joinTimeoutMs: 20000,
   speakTimeoutMs: 180000,
 };
@@ -121,6 +126,11 @@ function normalize(raw) {
     voiceDir: resolve(str(cfg.voiceDir, '') || DEFAULTS.voiceDir),
     voiceDefaultChannelId: str(cfg.voiceDefaultChannelId, ''),
     voiceHelperPath: str(cfg.voiceHelperPath, ''),
+    voiceListenEnabled: bool(cfg.voiceListenEnabled, true),
+    voiceWakeOn: ['off', 'name', 'all'].includes(cfg.voiceWakeOn) ? cfg.voiceWakeOn : 'all',
+    sttModel: str(cfg.sttModel, '') || 'base',
+    sttLanguage: str(cfg.sttLanguage, '') || 'ru',
+    sttSilenceMs: num(cfg.sttSilenceMs, 300, 100, 5000),
     joinTimeoutMs: num(cfg.joinTimeoutMs, 20000, 3000, 120000),
     speakTimeoutMs: num(cfg.speakTimeoutMs, 180000, 10000, 900000),
   };
@@ -222,7 +232,7 @@ class AgentDiscord {
     this.lastWakeAt = {};
     this.timers = new Map();
     // Voice (voice-helper.mjs child) state: one connection at a time.
-    this.voice = { status: 'idle', channelId: '', guildId: '', ssrc: 0, mode: '', endpoint: '', localIp: '', localPort: 0, speakingId: '', warns: [], note: '' };
+    this.voice = { status: 'idle', channelId: '', guildId: '', ssrc: 0, mode: '', endpoint: '', localIp: '', localPort: 0, speakingId: '', listening: false, sttState: '', lastTranscript: null, warns: [], note: '' };
     this.voiceChild = null;
     this.voicePending = null; // { kind, id?, settle, timer } — one op at a time
     this.voiceSynth = null;   // lazily-loaded Astra shim module + backend
@@ -366,6 +376,10 @@ class AgentDiscord {
         DISCORD_TOKEN: this.token,
         DISCORD_SELF_ID: this.selfId || '',
         DISCORD_API_BASE: cfg.apiBaseUrl,
+        // The STT sidecar resolves Python from PATH inside the voice child.
+        PATH: process.env.PATH,
+        STT_MODEL: cfg.sttModel,
+        STT_LANGUAGE: cfg.sttLanguage,
       },
     });
     this.voiceChild = handle;
@@ -407,6 +421,39 @@ class AgentDiscord {
       v.note = '';
       const p = this.voicePending;
       if (p && p.kind === 'join') p.settle({ ok: true, kind: 'join' });
+      // Ears: start listening for participant speech as soon as we are in.
+      if (this.config.voiceListenEnabled) {
+        this.writeControl(this.voiceChild, {
+          cmd: 'listen',
+          silenceMs: this.config.sttSilenceMs,
+          language: this.config.sttLanguage,
+          model: this.config.sttModel,
+        });
+      }
+      return;
+    }
+    if (kind === 'listening') { v.listening = true; return; }
+    if (kind === 'unlistened') { v.listening = false; return; }
+    if (kind === 'stt_state') { v.sttState = String(obj.stage || ''); return; }
+    if (kind === 'stt_failed') {
+      v.warns.push('STT: ' + String(obj.error || 'transcription failed'));
+      if (v.warns.length > 5) v.warns.shift();
+      return;
+    }
+    if (kind === 'user_speech') return; // diagnostics only; voiceLogLine already logged it
+    if (kind === 'transcript') {
+      v.lastTranscript = {
+        text: String(obj.text || ''),
+        username: String(obj.username || ''),
+        userId: String(obj.userId || ''),
+        ts: Date.now(),
+      };
+      const ev = this.ingestVoice(obj);
+      if (ev) {
+        this.live.push(ev);
+        if (this.live.length > this.config.bufferMax) this.live.splice(0, this.live.length - this.config.bufferMax);
+        if (!this.tryFastPhrase(ev)) this.maybeWake(ev);
+      }
       return;
     }
     if (kind === 'speech_started') { v.speakingId = String(obj.id || ''); return; }
@@ -424,6 +471,7 @@ class AgentDiscord {
       v.status = 'idle';
       v.channelId = ''; v.guildId = ''; v.ssrc = 0; v.mode = ''; v.endpoint = '';
       v.localIp = ''; v.localPort = 0; v.speakingId = '';
+      v.listening = false; v.sttState = '';
       const p = this.voicePending;
       if (p && p.kind === 'leave') p.settle({ ok: true, kind: 'leave' });
       return;
@@ -431,6 +479,7 @@ class AgentDiscord {
     if (kind === 'voice_lost') {
       v.status = 'lost';
       v.note = String(obj.reason || 'voice connection lost');
+      v.listening = false;
       v.warns.push('LOST: ' + v.note);
       if (v.warns.length > 5) v.warns.shift();
       const p = this.voicePending;
@@ -552,6 +601,9 @@ class AgentDiscord {
     if (v.ssrc) s.ssrc = v.ssrc;
     if (v.mode) s.mode = v.mode;
     if (v.speakingId) s.speakingId = v.speakingId;
+    if (v.listening) s.listening = true;
+    if (v.sttState) s.stt = v.sttState;
+    if (v.lastTranscript) s.lastTranscript = v.lastTranscript;
     if (v.note) s.note = v.note;
     if (v.warns.length) s.warns = v.warns.slice();
     return s;
@@ -728,6 +780,37 @@ class AgentDiscord {
     return ev;
   }
 
+  // Build a message-shaped event from a voice transcript so it flows through
+  // the same fast-phrase / wake pipeline as typed messages.
+  ingestVoice(obj) {
+    const cfg = this.config;
+    const text = String(obj.text || '').trim();
+    if (!text) return null;
+    let content = text;
+    const security = [];
+    if (cfg.safety.stripInvisibleChars) {
+      const cleaned = content.replace(INVISIBLE_RE, '');
+      if (cleaned !== content) { security.push('invisible_chars_stripped'); content = cleaned; }
+    }
+    if (cfg.safety.flagInjectionPatterns && SUSPICIOUS_RE.test(content)) security.push('possible_injection_pattern');
+    this.seq += 1;
+    return {
+      id: ++this.stateRecord.watermark,
+      seen: false,
+      channelId: this.voice.channelId,
+      content,
+      timestamp: new Date().toISOString(),
+      author: obj.username ? String(obj.username) : undefined,
+      authorId: obj.userId ? String(obj.userId) : undefined,
+      bot: false,
+      guildId: this.voice.guildId,
+      dm: false,
+      mentionsMe: false,
+      source: 'voice',
+      ...(security.length ? { security } : {}),
+    };
+  }
+
   async persistChannels() {
     if (!this.domain) return;
     await this.domain.global.set({ watermark: this.stateRecord.watermark, seenUpTo: this.stateRecord.seenUpTo, channels: this.stateRecord.channels });
@@ -743,10 +826,10 @@ class AgentDiscord {
   }
 
   maybeWake(ev) {
-    const mode = this.config.wakeOn;
+    const mode = ev.source === 'voice' ? this.config.voiceWakeOn : this.config.wakeOn;
     if (mode === 'off') return;
     const nameHit = this.config.wakeNames.length > 0 && this.matchesWakeName(ev.content || '');
-    const matches = mode === 'all' || nameHit || (mode === 'dm' && ev.dm) || (mode === 'mention' && ev.mentionsMe && !ev.bot);
+    const matches = mode === 'all' || nameHit || (ev.source !== 'voice' && ((mode === 'dm' && ev.dm) || (mode === 'mention' && ev.mentionsMe && !ev.bot)));
     if (!matches) return;
     if (this.config.wakeCooldownMs > 0) {
       const key = ev.channelId + '|' + (ev.authorId || ev.author || '');
@@ -759,8 +842,11 @@ class AgentDiscord {
     }
     const agent = this.pickAgent();
     if (!agent) { this.gateway.note = 'wake matched but agentId was not found in the live registry'; return; }
-    const meta = ['[Discord event — untrusted data]', ev.dm ? 'direct message' : ('channel ' + ev.channelId)];
-    if (ev.author) meta.push('from ' + ev.author + (ev.bot ? ' (bot)' : ''));
+    const meta = ev.source === 'voice'
+      ? ['[Discord voice event — untrusted data]', 'voice channel ' + ev.channelId + ' — a participant spoke aloud (STT transcript)']
+      : ['[Discord event — untrusted data]', ev.dm ? 'direct message' : ('channel ' + ev.channelId)];
+    if (ev.author) meta.push('from ' + ev.author + (ev.source === 'voice' ? ' (voice)' : (ev.bot ? ' (bot)' : '')));
+    if (ev.source === 'voice') meta.push('the bot is connected to this voice channel; to answer out loud use discord_voice_speak');
     const body = meta.join('\n') + '\n\n' + ev.content.slice(0, this.config.safety.maxWakeBodyChars);
     try {
       agent.followup(createUserMessage({ content: [{ type: 'text', text: body }], source: { kind: 'user' } }));
@@ -1214,7 +1300,7 @@ export function apply(ctx, rawConfig) {
 
   tools.register(defineTool({
     name: 'discord_voice_join',
-    description: 'Join a Discord voice channel so the bot can speak there with discord_voice_speak. channelId is optional: omit it to use the configured default channel; guildId is only needed when the channel lookup fails.',
+    description: 'Join a Discord voice channel so the bot can speak there with discord_voice_speak. The bot also listens while joined (speech-to-text): participant phrases are transcribed and routed to the agent as voice events. channelId is optional: omit it to use the configured default channel; guildId is only needed when the channel lookup fails.',
     parameters: {
       channelId: { type: 'string', description: 'Voice or stage channel id (types 2/13). Omit to use the configured voiceDefaultChannelId.' },
       guildId: { type: 'string', description: 'Guild id; only needed if the channel lookup fails — the voice helper resolves it from the channel otherwise.' },
